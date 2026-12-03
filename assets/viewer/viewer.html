@@ -57,6 +57,7 @@ const FRAME_MS = 1000 / 24;
 
 let gl, prog, vao, instBuf;
 let manifest = null, bgData = null;
+let bgSorted = { data: null, z: null };   // background in far-to-near order
 const fgCache = new Map();
 let frameIndex = 0, frameCount = 1, playing = true;
 let lastAdvance = 0;
@@ -120,6 +121,11 @@ function lookAt(e, t, up) {
 }
 
 /* --------------------------------------------------------------- shaders */
+/* Splats are rendered as 2D gaussians projected from their 3D covariance
+   (EWA splatting, the same model the reference was rendered with). The quad is
+   built in the eigenbasis of the 2x2 screen covariance so its extent covers
+   3 standard deviations; the fragment stage evaluates exp(-0.5 * x^T C^-1 x).
+   Drawing only ~1 sigma and a steeper falloff is what left the holes before. */
 const VERT = `#version 300 es
 precision highp float;
 
@@ -128,6 +134,7 @@ layout(location=1) in vec3 aPos;
 layout(location=2) in vec4 aColor;
 layout(location=3) in vec3 aScale;
 layout(location=4) in vec4 aRot;
+layout(location=5) in float aFg;   // 1 for foreground rows, 0 for background
 
 uniform mat4 uView;
 uniform mat4 uProj;
@@ -141,14 +148,17 @@ uniform float uMaxPx;
 uniform vec3 uPosOffset;
 
 out vec4 vColor;
-out vec2 vLocal;
+out vec2 vLocal;      // pixel offset from the splat centre
+out vec3 vCov;        // inverse covariance (a, b, c)
 
 vec3 qrot(vec4 q, vec3 v) {
   return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
 }
 
 void main() {
-  vec3 pos = uBoundsMin + aPos * uBoundsSpan + uPosOffset;
+  /* Only foreground rows receive the per-frame alignment shift, so both
+     layers can share one depth-sorted draw call. */
+  vec3 pos = uBoundsMin + aPos * uBoundsSpan + uPosOffset * aFg;
   vec4 viewPos = uView * vec4(pos, 1.0);
   if (viewPos.z > -0.05) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -158,40 +168,64 @@ void main() {
   vec4 clip = uProj * viewPos;
   float invZ = 1.0 / -viewPos.z;
 
+  /* World-space covariance C = R S S^T R^T. Project it with the Jacobian J of
+     the perspective map to get the 2x2 screen covariance C' = J C J^T. */
   vec3 sc = exp(uScaleRange.x + aScale * (uScaleRange.y - uScaleRange.x));
-  vec4 q = aRot * 2.0 - 1.0;
+  vec4 q = normalize(aRot * 2.0 - 1.0);
   mat3 rotView = mat3(uView);
-  vec3 ax = rotView * qrot(q, vec3(sc.x, 0.0, 0.0));
-  vec3 ay = rotView * qrot(q, vec3(0.0, sc.y, 0.0));
+  vec3 a0 = rotView * qrot(q, vec3(sc.x, 0.0, 0.0));
+  vec3 a1 = rotView * qrot(q, vec3(0.0, sc.y, 0.0));
+  vec3 a2 = rotView * qrot(q, vec3(0.0, 0.0, sc.z));
 
-  vec2 p0 = ax.xy * invZ * uFocal;
-  vec2 p1 = ay.xy * invZ * uFocal;
+  vec3 vp = viewPos.xyz;
+  /* Rows of the Jacobian of the perspective map at this point. */
+  vec3 Ju = vec3(uFocal.x * invZ, 0.0, uFocal.x * vp.x * invZ * invZ);
+  vec3 Jv = vec3(0.0, uFocal.y * invZ, uFocal.y * vp.y * invZ * invZ);
 
-  vec2 offset = (aCorner.x * p0 + aCorner.y * p1) * uSizeMul;
+  /* Screen image of each covariance axis; C' = sum_k (J a_k)(J a_k)^T. */
+  float du0 = dot(Ju, a0), du1 = dot(Ju, a1), du2 = dot(Ju, a2);
+  float dv0 = dot(Jv, a0), dv1 = dot(Jv, a1), dv2 = dot(Jv, a2);
+
+  float cxx = du0 * du0 + du1 * du1 + du2 * du2;
+  float cxy = du0 * dv0 + du1 * dv1 + du2 * dv2;
+  float cyy = dv0 * dv0 + dv1 * dv1 + dv2 * dv2;
+
+  cxx += 0.3;   // low-pass filter so sub-pixel splats stay visible
+  cyy += 0.3;
+
+  float det = max(cxx * cyy - cxy * cxy, 1e-9);
+  float mid = 0.5 * (cxx + cyy);
+  float disc = sqrt(max(mid * mid - det, 0.0));
+  float lam = max(mid + disc, 1e-9);     // major eigenvalue
+  float radius = 3.0 * sqrt(lam);
+
+  vec2 offset = aCorner * radius * uSizeMul;
   float maxPx = uMaxPx;
   float len = length(offset);
   if (len > maxPx) offset *= maxPx / len;
-  if (len < 1.5) offset = aCorner * 1.5;
 
   clip.xy += offset / uViewport * 2.0 * clip.w;
   gl_Position = clip;
 
+  /* Store inverse covariance entries; the fragment evaluates the gaussian. */
   vColor = aColor;
-  vLocal = aCorner;
+  vCov = vec3(cyy / det, -cxy / det, cxx / det);
+  vLocal = offset;
 }`;
 
 const FRAG = `#version 300 es
 precision highp float;
 in vec4 vColor;
+in vec3 vCov;
 in vec2 vLocal;
 out vec4 outColor;
 
 void main() {
-  float r2 = dot(vLocal, vLocal);
-  if (r2 > 1.0) discard;
-  float a = exp(-2.0 * r2) * vColor.a;
-  float cutoff = (vColor.a < 0.35) ? 0.12 : 0.02;
-  if (a < cutoff) discard;
+  float pwr = -0.5 * (vCov.x * vLocal.x * vLocal.x
+                    + 2.0 * vCov.y * vLocal.x * vLocal.y
+                    + vCov.z * vLocal.y * vLocal.y);
+  float a = exp(min(pwr, 0.0)) * vColor.a;
+  if (a < 1.0 / 255.0) discard;
   outColor = vec4(vColor.rgb * a, a);
 }`;
 
@@ -258,6 +292,10 @@ function setStride(stride) {
   gl.enableVertexAttribArray(4);          // rotation: 4 x uint8 @ 13
   gl.vertexAttribPointer(4, 4, gl.UNSIGNED_BYTE, true, stride, 13);
   gl.vertexAttribDivisor(4, 1);
+
+  gl.enableVertexAttribArray(5);          // foreground flag @ 17 (spare byte)
+  gl.vertexAttribPointer(5, 1, gl.UNSIGNED_BYTE, false, stride, 17);
+  gl.vertexAttribDivisor(5, 1);
 }
 
 function upload(bytes) {
@@ -293,7 +331,7 @@ function depthSort(input, stride) {
     if (d < lo) lo = d;
     if (d > hi) hi = d;
   }
-  if (!(hi > lo)) return bytes;   // unchanged order is fine for a flat scene
+  if (!(hi > lo)) return { data: bytes, z: zs };
   const BUCKETS = 4096;
   const scale = (BUCKETS - 1) / (hi - lo);
   const counts = new Uint32Array(BUCKETS + 1);
@@ -305,12 +343,50 @@ function depthSort(input, stride) {
   }
   for (let b = 0; b < BUCKETS; b++) counts[b + 1] += counts[b];
   const out = new Uint8Array(bytes.byteLength);
+  const outZ = new Float32Array(n);
   const row = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   for (let i = 0; i < n; i++) {
-    const dst = counts[bucket[i]]++ * stride;
+    const slot = counts[bucket[i]]++;
+    const dst = slot * stride;
     out.set(row.subarray(i * stride, i * stride + stride), dst);
+    outZ[slot] = zs[i];
   }
-  return out;
+  return { data: out, z: outZ };
+}
+
+/* Merge two far-to-near sorted layers into one stream so a single draw call
+   interleaves them by depth. Drawing all background then all foreground is
+   what let foreground splats that sit behind the laptop paint over it; an O(n)
+   two-pointer merge keeps the ordering correct without re-sorting per frame. */
+let mergedBuf = null, mergedCount = -1, mergedFrame = -2;
+function mergeLayers(fg, fi) {
+  /* Audio-like reuse: the merged order only changes when the foreground frame
+     (or the camera sort) changes, so cache it instead of rebuilding every rAF. */
+  if (fi === mergedFrame && mergedCount > 0) return mergedCount;
+  const bg = bgSorted.data, bgZ = bgSorted.z;
+  const bgN = bg.length / STRIDE;
+  const fgData = fg ? fg.data : null, fgZ = fg ? fg.z : null;
+  const fgN = fgData ? fgData.length / STRIDE : 0;
+  const total = bgN + fgN;
+  const need = total * STRIDE;
+  if (!mergedBuf || mergedBuf.byteLength !== need) mergedBuf = new Uint8Array(need);
+  const out = mergedBuf, row = new Uint8Array(STRIDE);
+  let i = 0, j = 0, k = 0;
+  while (i < bgN && j < fgN) {
+    let src;
+    if (bgZ[i] >= fgZ[j]) { src = bg.subarray(i * STRIDE, i * STRIDE + STRIDE); i++; row[17] = 0; }
+    else { src = fgData.subarray(j * STRIDE, j * STRIDE + STRIDE); j++; row[17] = 1; }
+    out.set(src, k * STRIDE);
+    if (row[17]) out[k * STRIDE + 17] = 1;
+    k++;
+  }
+  while (i < bgN) { out.set(bg.subarray(i * STRIDE, i * STRIDE + STRIDE), k * STRIDE); i++; k++; }
+  while (j < fgN) {
+    out.set(fgData.subarray(j * STRIDE, j * STRIDE + STRIDE), k * STRIDE);
+    out[k * STRIDE + 17] = 1; j++; k++;
+  }
+  mergedFrame = fi; mergedCount = total;
+  return total;
 }
 
 /* ---------------------------------------------------------------- render */
@@ -365,33 +441,24 @@ function render() {
   gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsMin'), bounds.min);
   gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsSpan'), bounds.span);
   gl.uniform2fv(gl.getUniformLocation(prog, 'uScaleRange'), scaleRange);
-  /* Stored gaussians are ~1-3 px across at their own depth, so a small
-     multiplier closes the sampling gaps. The cap is kept close to that scale:
-     letting a near splat grow to a fifth of the frame was what smeared the
-     subject and the bed edges into the blurry streaks seen before. */
-  gl.uniform1f(gl.getUniformLocation(prog, 'uMaxPx'), Math.min(w, h) * 0.045);
+  /* With the real EWA covariance the stored sizes are already correct, so no
+     inflation is needed. The cap only guards the handful of splats very close
+     to the camera from covering the frame. */
+  gl.uniform1f(gl.getUniformLocation(prog, 'uMaxPx'), Math.min(w, h) * 0.15);
 
-  /* Background wall: a modest multiplier closes its gaps without smearing. */
-  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 2.0);
-  gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), 0, 0, 0);
-  upload(bgData);
-  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, manifest.background.count);
+  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 1.0);
+  /* The foreground cloud is rebuilt per frame from scratch, so each frame's
+     subject drifts by a few cm. The stored alignment shift is applied only to
+     foreground rows (via aFg in the shader) to remove that wobble. */
+  const off = (manifest.align && manifest.align[frameIndex]) || [0, 0, 0];
+  gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), off[0], off[1], off[2]);
 
+  /* Both layers go out in one globally depth-sorted draw so foreground splats
+     behind the laptop no longer bleed over it. */
   const fg = fgCache.get(frameIndex);
-  if (fg) {
-    /* The foreground is rebuilt per frame from scratch, so each frame's cloud
-       sits at a slightly different place (a few cm of drift). Shifting it onto
-       a common anchor removes that frame-to-frame jitter against the static
-       background, which is what makes the subject appear to wobble. */
-    const off = manifest.align && manifest.align[frameIndex];
-    if (off) gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), off[0], off[1], off[2]);
-    else gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), 0, 0, 0);
-    /* The subject is closer, so the same world size covers more pixels; a
-       slightly larger multiplier keeps hair and skin continuous. */
-    gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 2.7);
-    upload(fg);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, manifest.frames[frameIndex].count);
-  }
+  const total = mergeLayers(fg, frameIndex);
+  upload(mergedBuf.subarray(0, total * STRIDE));
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, total);
 }
 
 /* ----------------------------------------------------------- interaction */
@@ -438,7 +505,8 @@ function scheduleSort() {
 function resortVisible() {
   if (!manifest || !bgData) return;
   updateEye();
-  bgData = depthSort(bgData, STRIDE);
+  bgSorted = depthSort(bgData, STRIDE);
+  mergedFrame = -2;                    // background order changed, rebuild merge
   const cur = fgCache.get(frameIndex);
   if (cur) fgCache.set(frameIndex, depthSort(cur, STRIDE));
 }
@@ -525,7 +593,7 @@ async function loadScene() {
   /* Sort against the initial view so the first frames are ordered too. */
   updateEye();
   bgData = await grab(manifest.background.file, 'high');
-  bgData = depthSort(bgData, STRIDE);
+  bgSorted = depthSort(bgData, STRIDE);
   fgCache.set(0, depthSort(await grab(manifest.frames[0].file, 'high'), STRIDE));
 
   statusEl.classList.add('hide');
