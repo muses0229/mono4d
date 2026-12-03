@@ -50,7 +50,14 @@ const barFill = document.getElementById('barFill');
    halving the bytes, so the scene comes from there and falls back to the copy
    committed next to this page if the CDN is unreachable. */
 const DATA = 'data/';
+/* Bump DATA_VER whenever the packed payload changes. jsDelivr pins `@main`
+   behind a 7-day cache, so without a version query the manifest (and the
+   alignment data inside it) would keep serving stale bytes after a deploy. */
+const DATA_VER = '20261203b';
 const CDN_DATA = 'https://cdn.jsdelivr.net/gh/muses0229/mono4d@main/assets/viewer/data/';
+function withVer(url) {
+  return url + (url.includes('?') ? '&' : '?') + 'v=' + DATA_VER;
+}
 let dataBase = DATA;
 let STRIDE = 20;                      // row size, taken from the manifest at load time
 const FRAME_MS = 1000 / 24;
@@ -446,10 +453,13 @@ function render() {
      to the camera from covering the frame. */
   gl.uniform1f(gl.getUniformLocation(prog, 'uMaxPx'), Math.min(w, h) * 0.15);
 
-  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 1.0);
-  /* The foreground cloud is rebuilt per frame from scratch, so each frame's
-     subject drifts by a few cm. The stored alignment shift is applied only to
-     foreground rows (via aFg in the shader) to remove that wobble. */
+  /* The EWA covariance already yields the right footprint; a slight trim
+     keeps the splats crisp instead of reading as a soft blob. */
+  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 0.92);
+  /* The foreground cloud is rebuilt per frame, so it carries a little
+     high-frequency wobble. The stored alignment is a low-passed centroid
+     correction: it removes that jitter while leaving the subject's real
+     motion intact. It is applied only to foreground rows (aFg). */
   const off = (manifest.align && manifest.align[frameIndex]) || [0, 0, 0];
   gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), off[0], off[1], off[2]);
 
@@ -517,7 +527,7 @@ const pending = [];
 async function fetchJSON(name) {
   for (const base of [CDN_DATA, DATA]) {
     try {
-      const res = await fetch(base + name);
+      const res = await fetch(withVer(base + name));
       if (res.ok) { dataBase = base; return await res.json(); }
     } catch (_) { /* try the next source */ }
   }
@@ -531,7 +541,7 @@ async function grab(name, priority) {
   let lastErr = null;
   for (const base of order) {
     try {
-      const res = await fetch(base + name, priority ? { priority } : undefined);
+      const res = await fetch(withVer(base + name), priority ? { priority } : undefined);
       if (!res.ok) throw new Error(res.status + ' for ' + base + name);
       return await res.arrayBuffer();
     } catch (err) { lastErr = err; }
