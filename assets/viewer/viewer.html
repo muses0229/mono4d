@@ -61,10 +61,17 @@ const fgCache = new Map();
 let frameIndex = 0, frameCount = 1, playing = true;
 let lastAdvance = 0;
 
-const cam = { yaw: 0, pitch: 0.05, dist: 4, target: [0, 0, 0] };
+const cam = { yaw: 0, pitch: 0, dist: 4, target: [0, 0, 0] };
+/* The clip is a near-static shot: the camera drifts only a few pixels over the
+   whole sequence. Orbit and zoom are therefore clamped to that small envelope
+   so the view never leaves the region the reconstruction actually covers. */
+const CAM_LIMIT = { yaw: 0.20, pitch: 0.12, zoomMin: 0.90, zoomMax: 1.25 };
+let baseDist = 1;                     // distance that frames the subject exactly
+let zoom = 1;
 const bounds = { min: [0, 0, 0], max: [1, 1, 1], span: [1, 1, 1] };
 let scaleRange = [-14, 2];
 let sceneSpan = 1;
+let fovY = 0.418;   // vertical field of view, from the dataset intrinsics
 let eye = [0, 0, -4];
 
 /* ------------------------------------------------------------------ math */
@@ -122,6 +129,8 @@ uniform float uFocal;
 uniform vec3 uBoundsMin;
 uniform vec3 uBoundsSpan;
 uniform vec2 uScaleRange;
+uniform float uSizeMul;
+uniform float uMaxPx;
 
 out vec4 vColor;
 out vec2 vLocal;
@@ -150,8 +159,8 @@ void main() {
   vec2 p0 = ax.xy * invZ * uFocal;
   vec2 p1 = ay.xy * invZ * uFocal;
 
-  vec2 offset = (aCorner.x * p0 + aCorner.y * p1) * 3.0;
-  float maxPx = min(uViewport.x, uViewport.y) * 0.3;
+  vec2 offset = (aCorner.x * p0 + aCorner.y * p1) * uSizeMul;
+  float maxPx = uMaxPx;
   float len = length(offset);
   if (len > maxPx) offset *= maxPx / len;
   if (len < 1.5) offset = aCorner * 1.5;
@@ -173,7 +182,8 @@ void main() {
   float r2 = dot(vLocal, vLocal);
   if (r2 > 1.0) discard;
   float a = exp(-2.0 * r2) * vColor.a;
-  if (a < 0.004) discard;
+  float cutoff = (vColor.a < 0.35) ? 0.12 : 0.02;
+  if (a < cutoff) discard;
   outColor = vec4(vColor.rgb * a, a);
 }`;
 
@@ -243,9 +253,56 @@ function setStride(stride) {
 }
 
 function upload(bytes) {
+  if (bytes instanceof Uint8Array) bytes = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
   gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.DYNAMIC_DRAW);
   gl.bindVertexArray(vao);
+}
+
+/* Back-to-front order along the view direction. The camera moves inside a
+   small envelope, so one pass at load time is enough and playback stays free.
+   Positions are uint16 in the row's first six bytes, which lets a counting
+   sort run in O(n) instead of a comparison sort over a million rows. */
+function depthSort(input, stride) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const n = bytes.byteLength / stride;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const zs = new Float32Array(n);
+  let lo = Infinity, hi = -Infinity;
+  const spanZ = bounds.span[2], minZ = bounds.min[2];
+  const dz = cam.target[2] - eye[2];
+  const dx = cam.target[0] - eye[0];
+  const dy = cam.target[1] - eye[1];
+  const len = Math.hypot(dx, dy, dz) || 1;
+  const fz = dz / len, fx = dx / len, fy = dy / len;
+  for (let i = 0; i < n; i++) {
+    const o = i * stride;
+    const x = bounds.min[0] + view.getUint16(o, true) / 65535 * bounds.span[0];
+    const y = bounds.min[1] + view.getUint16(o + 2, true) / 65535 * bounds.span[1];
+    const z = bounds.min[2] + view.getUint16(o + 4, true) / 65535 * spanZ;
+    const d = (x - eye[0]) * fx + (y - eye[1]) * fy + (z - eye[2]) * fz;
+    zs[i] = d;
+    if (d < lo) lo = d;
+    if (d > hi) hi = d;
+  }
+  if (!(hi > lo)) return bytes;   // unchanged order is fine for a flat scene
+  const BUCKETS = 4096;
+  const scale = (BUCKETS - 1) / (hi - lo);
+  const counts = new Uint32Array(BUCKETS + 1);
+  const bucket = new Uint16Array(n);
+  for (let i = 0; i < n; i++) {
+    const b = (BUCKETS - 1) - ((zs[i] - lo) * scale | 0);  // far first
+    bucket[i] = b;
+    counts[b + 1]++;
+  }
+  for (let b = 0; b < BUCKETS; b++) counts[b + 1] += counts[b];
+  const out = new Uint8Array(bytes.byteLength);
+  const row = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < n; i++) {
+    const dst = counts[bucket[i]]++ * stride;
+    out.set(row.subarray(i * stride, i * stride + stride), dst);
+  }
+  return out;
 }
 
 /* ---------------------------------------------------------------- render */
@@ -261,31 +318,48 @@ function resize() {
   return [w, h];
 }
 
+/* Position the eye on the orbit around the pivot. Kept separate because the
+   depth sort needs the same eye point while loading, before the first frame is
+   drawn. The dataset's first camera sits at the origin looking down +z, so the
+   viewer orbits on the -z side to stay in front of the scene. */
+function updateEye() {
+  const cy = Math.cos(cam.pitch), sy = Math.sin(cam.pitch);
+  const ct = Math.cos(cam.yaw), st = Math.sin(cam.yaw);
+  const d = baseDist * zoom;
+  eye = [
+    cam.target[0] - d * cy * st,
+    cam.target[1] + d * sy,
+    cam.target[2] - d * cy * ct,
+  ];
+}
+
 function render() {
   const [w, h] = resize();
   gl.clearColor(0.047, 0.059, 0.086, 1);
   gl.clear(gl.COLOR_BUFFER_BIT);
 
-  const cy = Math.cos(cam.pitch), sy = Math.sin(cam.pitch);
-  const ct = Math.cos(cam.yaw), st = Math.sin(cam.yaw);
-  // the dataset's first camera sits at the origin looking down +z,
-  // so the viewer orbits on the -z side to stay in front of the scene
-  eye = [
-    cam.target[0] - cam.dist * cy * st,
-    cam.target[1] + cam.dist * sy,
-    cam.target[2] - cam.dist * cy * ct,
-  ];
-
+  updateEye();
   const view = lookAt(eye, cam.target, [0, -1, 0]);
-  const proj = perspective(0.75, w / h, 0.01, 1000);
+  /* Use the dataset lens directly. The reconstruction was rendered with this
+     vertical angle, so honouring it reproduces the reference framing; the
+     canvas aspect only widens or narrows the sides. */
+  const aspect = w / h;
+  const fovYFrame = fovY;
+  const proj = perspective(fovYFrame, aspect, 0.01, 1000);
 
   gl.uniformMatrix4fv(gl.getUniformLocation(prog, 'uView'), false, view);
   gl.uniformMatrix4fv(gl.getUniformLocation(prog, 'uProj'), false, proj);
   gl.uniform2f(gl.getUniformLocation(prog, 'uViewport'), w, h);
-  gl.uniform1f(gl.getUniformLocation(prog, 'uFocal'), (h * 0.5) / Math.tan(0.75 / 2));
+  gl.uniform1f(gl.getUniformLocation(prog, 'uFocal'), (h * 0.5) / Math.tan(fovYFrame / 2));
   gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsMin'), bounds.min);
   gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsSpan'), bounds.span);
   gl.uniform2fv(gl.getUniformLocation(prog, 'uScaleRange'), scaleRange);
+  /* The reconstruction is sparse up close, so splats are drawn larger than
+     their stored size to close the gaps. The cap stops a near splat from
+     smearing across the frame. Both values were tuned against the reference
+     render of this clip. */
+  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 4.0);
+  gl.uniform1f(gl.getUniformLocation(prog, 'uMaxPx'), Math.min(w, h) * 0.25);
 
   /* Two sorted draws: background first, then the current foreground frame.
      Sorting close to a million rows every frame is too slow for playback, so
@@ -313,11 +387,14 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 canvas.addEventListener('pointermove', (e) => {
   if (!dragging) return;
-  cam.yaw -= (e.clientX - px) * 0.008;
-  cam.pitch = Math.max(-1.15, Math.min(1.15, cam.pitch - (e.clientY - py) * 0.008));
+  cam.yaw = Math.max(-CAM_LIMIT.yaw, Math.min(CAM_LIMIT.yaw,
+    cam.yaw - (e.clientX - px) * 0.0035));
+  cam.pitch = Math.max(-CAM_LIMIT.pitch, Math.min(CAM_LIMIT.pitch,
+    cam.pitch - (e.clientY - py) * 0.0035));
   px = e.clientX; py = e.clientY;
 });
 const stopDrag = (e) => {
+  if (dragging) scheduleSort();
   dragging = false;
   canvas.classList.remove('dragging');
   if (e && e.pointerId !== undefined) {
@@ -328,9 +405,27 @@ canvas.addEventListener('pointerup', stopDrag);
 canvas.addEventListener('pointercancel', stopDrag);
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  const next = cam.dist * (1 + Math.sign(e.deltaY) * 0.08);
-  cam.dist = Math.max(sceneSpan * 0.12, Math.min(sceneSpan * 4, next));
+  zoom = Math.max(CAM_LIMIT.zoomMin, Math.min(CAM_LIMIT.zoomMax,
+    zoom * (1 + Math.sign(e.deltaY) * 0.03)));
+  scheduleSort();
 }, { passive: false });
+
+/* Ordering is computed for one eye point. When the view settles somewhere
+   else the visible layers are re-sorted once, which keeps close-ups free of
+   the streaking that unsorted blending produces. Debounced so a drag does not
+   sort a million rows on every pointer move. */
+let sortTimer = 0;
+function scheduleSort() {
+  clearTimeout(sortTimer);
+  sortTimer = setTimeout(resortVisible, 140);
+}
+function resortVisible() {
+  if (!manifest || !bgData) return;
+  updateEye();
+  bgData = depthSort(bgData, STRIDE);
+  const cur = fgCache.get(frameIndex);
+  if (cur) fgCache.set(frameIndex, depthSort(cur, STRIDE));
+}
 
 /* --------------------------------------------------------------- loading */
 const pending = [];
@@ -378,13 +473,43 @@ async function loadScene() {
     (bounds.min[1] + bounds.max[1]) / 2,
     (bounds.min[2] + bounds.max[2]) / 2,
   ];
-  cam.dist = sceneSpan * 0.72;
+  /* The reconstruction was rendered with the dataset's own lens, so the
+     projection uses that exact vertical FOV instead of a generic one. The
+     pivot is the subject's centroid and the distance frames it the way the
+     reference clip does, which removes the large empty border. */
+  if (manifest.camera) {
+    fovY = manifest.camera.fovY;
+    CAM_LIMIT.zoomMin = manifest.camera.zoomMin ?? CAM_LIMIT.zoomMin;
+    CAM_LIMIT.zoomMax = manifest.camera.zoomMax ?? CAM_LIMIT.zoomMax;
+    cam.target = manifest.camera.pivot.slice();
+  } else {
+    cam.target = [
+      (bounds.min[0] + bounds.max[0]) / 2,
+      (bounds.min[1] + bounds.max[1]) / 2,
+      (bounds.min[2] + bounds.max[2]) / 2,
+    ];
+  }
+  /* The reconstruction camera sits at the world origin looking along +z, so
+     the distance that reproduces the reference framing is exactly the pivot's
+     depth. Using that distance is what fills the frame with the room instead
+     of leaving black borders. */
+  baseDist = manifest.camera
+    ? (manifest.camera.baseDist ?? Math.abs(manifest.camera.pivot[2]))
+    : sceneSpan * 0.72;
+  if (manifest.camera) {
+    CAM_LIMIT.yaw = manifest.camera.yawLimit ?? CAM_LIMIT.yaw;
+    CAM_LIMIT.pitch = manifest.camera.pitchLimit ?? CAM_LIMIT.pitch;
+  }
+  zoom = 1;
 
   frameCount = manifest.frames.length;
   frameLabel.textContent = 'frame 1 / ' + frameCount;
 
+  /* Sort against the initial view so the first frames are ordered too. */
+  updateEye();
   bgData = await grab(manifest.background.file, 'high');
-  fgCache.set(0, await grab(manifest.frames[0].file, 'high'));
+  bgData = depthSort(bgData, STRIDE);
+  fgCache.set(0, depthSort(await grab(manifest.frames[0].file, 'high'), STRIDE));
 
   statusEl.classList.add('hide');
   requestAnimationFrame(loop);
@@ -407,7 +532,7 @@ async function prefetch() {
       const i = pending.shift();
       if (fgCache.has(i)) continue;
       try {
-        fgCache.set(i, await grab(manifest.frames[i].file, 'low'));
+        fgCache.set(i, depthSort(await grab(manifest.frames[i].file, 'low'), STRIDE));
         barFill.style.width = (fgCache.size / frameCount * 100).toFixed(1) + '%';
       } catch (_) { /* a failed frame is retried on demand by the loop */ }
     }
@@ -452,8 +577,8 @@ window.__splatInfo = () => ({
   span: sceneSpan,
   camera: { ...cam },
 });
-window.__splatSetCamera = (yaw, pitch, dist) => {
-  cam.yaw = yaw; cam.pitch = pitch; cam.dist = dist;
+window.__splatSetCamera = (yaw, pitch, z) => {
+  cam.yaw = yaw; cam.pitch = pitch; zoom = z === undefined ? zoom : z;
 };
 window.__splatSeek = (i) => { frameIndex = i % frameCount; };
 window.__splatPause = () => { playing = false; };
