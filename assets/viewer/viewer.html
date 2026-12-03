@@ -65,22 +65,29 @@ const cam = { yaw: 0, pitch: 0, dist: 4, target: [0, 0, 0] };
 /* The clip is a near-static shot: the camera drifts only a few pixels over the
    whole sequence. Orbit and zoom are therefore clamped to that small envelope
    so the view never leaves the region the reconstruction actually covers. */
-const CAM_LIMIT = { yaw: 0.20, pitch: 0.12, zoomMin: 0.90, zoomMax: 1.25 };
+const CAM_LIMIT = { yaw: 0.045, pitch: 0.035, zoomMin: 0.95, zoomMax: 1.05 };
 let baseDist = 1;                     // distance that frames the subject exactly
 let zoom = 1;
 const bounds = { min: [0, 0, 0], max: [1, 1, 1], span: [1, 1, 1] };
 let scaleRange = [-14, 2];
 let sceneSpan = 1;
-let fovY = 0.418;   // vertical field of view, from the dataset intrinsics
+/* focalNorm is the dataset focal length expressed in units of the input image
+   size (fx / inputWidth). The render camera uses the same optical centre on a
+   square image, so the pixel focal lengths follow from the canvas dimensions. */
+let focalNorm = 2.356902;
+let fovY = 0.418087;
 let eye = [0, 0, -4];
 
 /* ------------------------------------------------------------------ math */
-function perspective(fovY, aspect, near, far) {
-  const f = 1 / Math.tan(fovY / 2);
+/* The reference clip is a square reconstruction stretched to a 16:9 frame,
+   i.e. non-square pixels. That means the horizontal and vertical focal
+   lengths differ (fx != fy), so the projection is built from both directly
+   instead of from a single vertical FOV. */
+function perspective(fx, fy, w, h, near, far) {
   const nf = 1 / (near - far);
   return new Float32Array([
-    f / aspect, 0, 0, 0,
-    0, f, 0, 0,
+    2 * fx / w, 0, 0, 0,
+    0, 2 * fy / h, 0, 0,
     0, 0, (far + near) * nf, -1,
     0, 0, 2 * far * near * nf, 0,
   ]);
@@ -125,12 +132,13 @@ layout(location=4) in vec4 aRot;
 uniform mat4 uView;
 uniform mat4 uProj;
 uniform vec2 uViewport;
-uniform float uFocal;
+uniform vec2 uFocal;
 uniform vec3 uBoundsMin;
 uniform vec3 uBoundsSpan;
 uniform vec2 uScaleRange;
 uniform float uSizeMul;
 uniform float uMaxPx;
+uniform vec3 uPosOffset;
 
 out vec4 vColor;
 out vec2 vLocal;
@@ -140,7 +148,7 @@ vec3 qrot(vec4 q, vec3 v) {
 }
 
 void main() {
-  vec3 pos = uBoundsMin + aPos * uBoundsSpan;
+  vec3 pos = uBoundsMin + aPos * uBoundsSpan + uPosOffset;
   vec4 viewPos = uView * vec4(pos, 1.0);
   if (viewPos.z > -0.05) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -340,39 +348,47 @@ function render() {
 
   updateEye();
   const view = lookAt(eye, cam.target, [0, -1, 0]);
-  /* Use the dataset lens directly. The reconstruction was rendered with this
-     vertical angle, so honouring it reproduces the reference framing; the
-     canvas aspect only widens or narrows the sides. */
-  const aspect = w / h;
-  const fovYFrame = fovY;
-  const proj = perspective(fovYFrame, aspect, 0.01, 1000);
+  /* The dataset was reconstructed at a single square resolution with one focal
+     length in pixels. The reference clip stretches that square onto the 16:9
+     frame, so the pixel focal lengths are focalNorm * width and focalNorm *
+     height. Using two different focal lengths is what removes the black side
+     borders: an isotropic projection widened the horizontal view past the
+     reconstructed region. */
+  const fx = focalNorm * w;
+  const fy = focalNorm * h;
+  const proj = perspective(fx, fy, w, h, 0.01, 1000);
 
   gl.uniformMatrix4fv(gl.getUniformLocation(prog, 'uView'), false, view);
   gl.uniformMatrix4fv(gl.getUniformLocation(prog, 'uProj'), false, proj);
   gl.uniform2f(gl.getUniformLocation(prog, 'uViewport'), w, h);
-  gl.uniform1f(gl.getUniformLocation(prog, 'uFocal'), (h * 0.5) / Math.tan(fovYFrame / 2));
+  gl.uniform2f(gl.getUniformLocation(prog, 'uFocal'), fx, fy);
   gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsMin'), bounds.min);
   gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsSpan'), bounds.span);
   gl.uniform2fv(gl.getUniformLocation(prog, 'uScaleRange'), scaleRange);
-  /* The reconstruction is sparse up close, so splats are drawn larger than
-     their stored size to close the gaps. The cap stops a near splat from
-     smearing across the frame. Both values were tuned against the reference
-     render of this clip. */
-  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 4.0);
-  gl.uniform1f(gl.getUniformLocation(prog, 'uMaxPx'), Math.min(w, h) * 0.25);
+  /* Stored gaussians are ~1-3 px across at their own depth, so a small
+     multiplier closes the sampling gaps. The cap is kept close to that scale:
+     letting a near splat grow to a fifth of the frame was what smeared the
+     subject and the bed edges into the blurry streaks seen before. */
+  gl.uniform1f(gl.getUniformLocation(prog, 'uMaxPx'), Math.min(w, h) * 0.045);
 
-  /* Two sorted draws: background first, then the current foreground frame.
-     Sorting close to a million rows every frame is too slow for playback, so
-     each layer is re-sorted only when the camera settles. The background is
-     drawn first and the subject second, so the subject always reads on top. */
-  /* These gaussians are almost fully opaque (alpha ~0.99), so the blend
-     result barely depends on draw order and sorting ~900k rows every frame
-     would stall playback. Straight blending is visually fine and stays fast. */
+  /* Background wall: a modest multiplier closes its gaps without smearing. */
+  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 2.0);
+  gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), 0, 0, 0);
   upload(bgData);
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, manifest.background.count);
 
   const fg = fgCache.get(frameIndex);
   if (fg) {
+    /* The foreground is rebuilt per frame from scratch, so each frame's cloud
+       sits at a slightly different place (a few cm of drift). Shifting it onto
+       a common anchor removes that frame-to-frame jitter against the static
+       background, which is what makes the subject appear to wobble. */
+    const off = manifest.align && manifest.align[frameIndex];
+    if (off) gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), off[0], off[1], off[2]);
+    else gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), 0, 0, 0);
+    /* The subject is closer, so the same world size covers more pixels; a
+       slightly larger multiplier keeps hair and skin continuous. */
+    gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 2.7);
     upload(fg);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, manifest.frames[frameIndex].count);
   }
@@ -479,6 +495,7 @@ async function loadScene() {
      reference clip does, which removes the large empty border. */
   if (manifest.camera) {
     fovY = manifest.camera.fovY;
+    focalNorm = manifest.camera.focalNorm ?? focalNorm;
     CAM_LIMIT.zoomMin = manifest.camera.zoomMin ?? CAM_LIMIT.zoomMin;
     CAM_LIMIT.zoomMax = manifest.camera.zoomMax ?? CAM_LIMIT.zoomMax;
     cam.target = manifest.camera.pivot.slice();
