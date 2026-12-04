@@ -32,9 +32,8 @@
 <div id="stage">
   <canvas id="gl"></canvas>
   <div id="hud">
-    <span class="pill" id="frameLabel">frame 1 / 1</span>
     <div id="bar"><div id="barFill"></div></div>
-    <span class="pill">drag to orbit · scroll to zoom</span>
+    <span class="pill">drag to view · scroll to zoom</span>
   </div>
   <div id="status">Loading 4D scene…</div>
 </div>
@@ -42,7 +41,6 @@
 <script type="module">
 const canvas = document.getElementById('gl');
 const statusEl = document.getElementById('status');
-const frameLabel = document.getElementById('frameLabel');
 const barFill = document.getElementById('barFill');
 
 /* The splat payload is ~171 MB, which is slow to pull from GitHub Pages
@@ -64,19 +62,16 @@ let sceneConfig = { id: 'bed-shopping', aspect: 16 / 9, fps: 30, steps: 120, lat
 let gl, prog, vao, instBuf;
 let manifest = null, bgData = null;
 let calibration = null;
+let foregroundQuality = null, qualityBase = '';
 let bgSorted = { data: null, z: null };   // background in far-to-near order
 const fgCache = new Map();
 let frameIndex = 0, frameCount = 1, playing = true;
 let referenceStep = 0, viewTarget = [0, 0, 0];
 let lastAdvance = 0;
 
-const cam = { yaw: 0, pitch: 0, dist: 4, target: [0, 0, 0] };
-/* The clip is a near-static shot: the camera drifts only a few pixels over the
-   whole sequence. Orbit and zoom are therefore clamped to that small envelope
-   so the view never leaves the region the reconstruction actually covers. */
-const CAM_LIMIT = { yaw: 0.045, pitch: 0.035, zoomMin: 0.95, zoomMax: 1.05 };
+const cam = { offset: [0, 0, 0], target: [0, 0, 0] };
+let cameraEnvelope = { lateral: 0.05, forward: 0.15, radius: 0.15 };
 let baseDist = 1;                     // distance that frames the subject exactly
-let zoom = 1;
 const bounds = { min: [0, 0, 0], max: [1, 1, 1], span: [1, 1, 1] };
 let scaleRange = [-14, 2];
 let sceneSpan = 1;
@@ -144,6 +139,7 @@ layout(location=2) in vec4 aColor;
 layout(location=3) in vec3 aScale;
 layout(location=4) in vec4 aRot;
 layout(location=5) in float aFg;   // 1 for foreground rows, 0 for background
+layout(location=6) in float aConfidence;
 
 uniform mat4 uView;
 uniform mat4 uProj;
@@ -237,6 +233,8 @@ void main() {
 
   /* Store inverse covariance entries; the fragment evaluates the gaussian. */
   vColor = aColor;
+  // Zero is legacy padding (no filter). Sidecars use 1..255 for confidence.
+  vColor.a *= aConfidence > 0.0 ? aConfidence : 1.0;
   vCov = vec3(cyy / det, -cxy / det, cxx / det);
   vLocal = offset;
 }`;
@@ -324,6 +322,10 @@ function setStride(stride) {
   gl.enableVertexAttribArray(5);          // foreground flag @ 17 (spare byte)
   gl.vertexAttribPointer(5, 1, gl.UNSIGNED_BYTE, false, stride, 17);
   gl.vertexAttribDivisor(5, 1);
+
+  gl.enableVertexAttribArray(6);          // support confidence @ 18, normalized
+  gl.vertexAttribPointer(6, 1, gl.UNSIGNED_BYTE, true, stride, 18);
+  gl.vertexAttribDivisor(6, 1);
 }
 
 function upload(bytes) {
@@ -403,6 +405,7 @@ function depthSort(input, stride, frame = null) {
 let mergedBuf = null, mergedCount = -1, mergedFrame = -2;
 let sortGeneration = 0, mergedFg = null, uploadedFg = null;
 let uploadedFrame = -2, uploadedGeneration = -1;
+let lastDrawn = null;
 function mergeLayers(fg, fi) {
   /* Audio-like reuse: the merged order only changes when the foreground frame
      (or the camera sort) changes, so cache it instead of rebuilding every rAF. */
@@ -453,7 +456,7 @@ function nearestCachedFrame(fi) {
 /* ---------------------------------------------------------------- render */
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  // Keep the reference's 16:9 image even in fullscreen or a differently sized iframe.
+  // Keep this scene's reference aspect ratio in fullscreen and in the iframe.
   const cssW = Math.min(window.innerWidth, window.innerHeight * sceneConfig.aspect);
   const cssH = cssW / sceneConfig.aspect;
   canvas.style.width = cssW + 'px';
@@ -471,36 +474,59 @@ function resize() {
   return [w, h];
 }
 
-/* Position the eye on the orbit around the pivot. Kept separate because the
-   depth sort needs the same eye point while loading, before the first frame is
-   drawn. The dataset's first camera sits at the origin looking down +z, so the
-   viewer orbits on the -z side to stay in front of the scene. */
-function updateEye() {
-  const cy = Math.cos(cam.pitch), sy = Math.sin(cam.pitch);
-  const ct = Math.cos(cam.yaw), st = Math.sin(cam.yaw);
-  const d = baseDist * zoom;
-  eye = [
-    cam.target[0] - d * cy * st,
-    cam.target[1] + d * sy,
-    cam.target[2] - d * cy * ct,
-  ];
-  // infer_dyn.py: four 30-step translation segments, each using linspace(0,1).
+function referenceCameraOffset(step) {
   const segmentLength = sceneConfig.steps / 4;
-  const phase = 2 * Math.PI * (referenceStep % segmentLength) / (segmentLength - 1);
+  const phase = 2 * Math.PI * (step % segmentLength) / (segmentLength - 1);
   const lateral = sceneConfig.lateral * Math.sin(phase);
-  const offset = [Math.floor(referenceStep / segmentLength) % 2 === 0 ? lateral : 0,
-                  Math.floor(referenceStep / segmentLength) % 2 === 1 ? lateral : 0,
-                  sceneConfig.zoom * (1 - Math.cos(phase)) / 2];
-  eye = eye.map((v, i) => v + offset[i]);
-  viewTarget = cam.target.map((v, i) => v + offset[i]);
+  return [Math.floor(step / segmentLength) % 2 === 0 ? lateral : 0,
+          Math.floor(step / segmentLength) % 2 === 1 ? lateral : 0,
+          sceneConfig.zoom * (1 - Math.cos(phase)) / 2];
+}
+
+function configureCameraEnvelope() {
+  let lateral = 0, forward = 0, radius = 0;
+  for (let s = 0; s < sceneConfig.steps; s++) {
+    const p = referenceCameraOffset(s);
+    lateral = Math.max(lateral, Math.hypot(p[0], p[1]));
+    forward = Math.max(forward, p[2]);
+    radius = Math.max(radius, Math.hypot(...p));
+  }
+  cameraEnvelope = { lateral, forward, radius };
+  cam.offset = [0, 0, 0];
+}
+
+function clampUserCamera() {
+  const p = cam.offset;
+  const lateral = Math.hypot(p[0], p[1]);
+  if (lateral > cameraEnvelope.lateral && lateral > 0) {
+    p[0] *= cameraEnvelope.lateral / lateral;
+    p[1] *= cameraEnvelope.lateral / lateral;
+  }
+  // The reference only translates forward from the original camera. Bound
+  // combined displacement too, so diagonal drags do not exceed its amplitude.
+  const maxForward = Math.min(cameraEnvelope.forward,
+    Math.sqrt(Math.max(0, cameraEnvelope.radius ** 2 - p[0] ** 2 - p[1] ** 2)));
+  p[2] = Math.max(0, Math.min(maxForward, p[2]));
+}
+
+function updateEye() {
+  clampUserCamera();
+  eye = cam.offset.slice();
+  viewTarget = cam.target.map((v, i) => v + cam.offset[i]);
 }
 
 function render() {
   const [w, h] = resize();
+  updateEye();
+  const shown = nearestCachedFrame(frameIndex);
+  if (shown === undefined) return;
+  const cached = fgCache.get(shown);
+  if (lastDrawn && lastDrawn.frame === shown && lastDrawn.fg === cached &&
+      lastDrawn.generation === sortGeneration && lastDrawn.w === w && lastDrawn.h === h &&
+      lastDrawn.x === eye[0] && lastDrawn.y === eye[1] && lastDrawn.z === eye[2]) return;
   gl.clearColor(0.047, 0.059, 0.086, 1);
   gl.clear(gl.COLOR_BUFFER_BIT);
 
-  updateEye();
   const view = lookAt(eye, viewTarget, [0, -1, 0]);
   /* The dataset was reconstructed at a single square resolution with one focal
      length in pixels. The reference clip stretches that square onto the 16:9
@@ -530,8 +556,7 @@ function render() {
      fall back to the nearest cached frame's foreground rather than drawing the
      background alone — an empty foreground layer exposes the person-shaped hole
      in the background cloud as a black void. */
-  const shown = nearestCachedFrame(frameIndex);
-  const alignIdx = shown === undefined ? frameIndex : shown;
+  const alignIdx = shown;
   // The reference renders the reconstructed coordinates without viewer-added shifts.
   const off = [0, 0, 0];
   gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), off[0], off[1], off[2]);
@@ -546,7 +571,6 @@ function render() {
 
   /* Both layers go out in one globally depth-sorted draw so foreground splats
      behind the laptop no longer bleed over it. */
-  if (shown === undefined) return;
   let fg = fgCache.get(shown);
   if (fg.generation !== sortGeneration) {
     fg = depthSort(fg.data, STRIDE, shown);
@@ -560,6 +584,8 @@ function render() {
     uploadedFg = fg;
   }
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, total);
+  lastDrawn = { frame: shown, fg, generation: sortGeneration, w, h,
+                x: eye[0], y: eye[1], z: eye[2] };
 }
 
 /* ----------------------------------------------------------- interaction */
@@ -571,14 +597,12 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 canvas.addEventListener('pointermove', (e) => {
   if (!dragging) return;
-  cam.yaw = Math.max(-CAM_LIMIT.yaw, Math.min(CAM_LIMIT.yaw,
-    cam.yaw - (e.clientX - px) * 0.0035));
-  cam.pitch = Math.max(-CAM_LIMIT.pitch, Math.min(CAM_LIMIT.pitch,
-    cam.pitch - (e.clientY - py) * 0.0035));
+  cam.offset[0] -= (e.clientX - px) * cameraEnvelope.lateral / 150;
+  cam.offset[1] -= (e.clientY - py) * cameraEnvelope.lateral / 150;
+  clampUserCamera();
   px = e.clientX; py = e.clientY;
 });
 const stopDrag = (e) => {
-  if (dragging) scheduleSort();
   dragging = false;
   canvas.classList.remove('dragging');
   if (e && e.pointerId !== undefined) {
@@ -589,20 +613,13 @@ canvas.addEventListener('pointerup', stopDrag);
 canvas.addEventListener('pointercancel', stopDrag);
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  zoom = Math.max(CAM_LIMIT.zoomMin, Math.min(CAM_LIMIT.zoomMax,
-    zoom * (1 + Math.sign(e.deltaY) * 0.03)));
-  scheduleSort();
+  cam.offset[2] -= Math.sign(e.deltaY) * cameraEnvelope.forward * 0.06;
+  clampUserCamera();
+  // Translation does not change far-to-near order; no million-row resort is needed.
 }, { passive: false });
 
-/* Ordering is computed for one eye point. When the view settles somewhere
-   else the visible layers are re-sorted once, which keeps close-ups free of
-   the streaking that unsorted blending produces. Debounced so a drag does not
-   sort a million rows on every pointer move. */
-let sortTimer = 0;
-function scheduleSort() {
-  clearTimeout(sortTimer);
-  sortTimer = setTimeout(resortVisible, 140);
-}
+/* Explicit re-sort helper. The translation-only user camera keeps the same
+   forward direction, so ordinary dragging/zooming can reuse the sorted rows. */
 function resortVisible() {
   if (!manifest || !bgData) return;
   updateEye();
@@ -682,8 +699,22 @@ async function grab(name, priority) {
   throw lastErr;
 }
 
+async function loadForegroundFrame(index, priority) {
+  const buffer = await grab(manifest.frames[index].file, priority);
+  if (foregroundQuality) {
+    const entry = foregroundQuality.frames[index];
+    const confidence = new Uint8Array(await fetchOnce(qualityBase + entry.file, priority));
+    if (confidence.length !== manifest.frames[index].count || confidence.length !== entry.count) {
+      throw new Error('Foreground confidence/payload count mismatch');
+    }
+    const packed = new Uint8Array(buffer);
+    for (let i = 0; i < confidence.length; i++) packed[i * STRIDE + 18] = confidence[i];
+  }
+  return depthSort(buffer, STRIDE, index);
+}
+
 async function loadScene() {
-  const catalogResponse = await fetch('scene-catalog.json?v=multi-scene-v1');
+  const catalogResponse = await fetch('scene-catalog.json?v=manual-view-v1');
   if (!catalogResponse.ok) throw new Error('Could not load scene catalog');
   const catalog = await catalogResponse.json();
   const requested = new URL(window.location.href).searchParams.get('scene') || catalog.default;
@@ -699,6 +730,7 @@ async function loadScene() {
   CDN_DATA = ref ? 'https://cdn.jsdelivr.net/gh/muses0229/mono4d@' + ref + '/assets/viewer/' + DATA : DATA;
   dataBase = DATA;
   FRAME_MS = 1000 / sceneConfig.fps;
+  configureCameraEnvelope();
   document.title = 'Mono4D — ' + sceneConfig.label;
   manifest = await fetchJSON('manifest.json');
   const cameraResponse = await fetch(sceneConfig.calibration + '?v=multi-scene-v1');
@@ -706,6 +738,15 @@ async function loadScene() {
   calibration = await cameraResponse.json();
   if (calibration.frames.length !== manifest.frames.length) throw new Error('Camera/frame count mismatch');
   if (manifest.row !== 20) throw new Error('This viewer requires 20-byte packed splats');
+  if (sceneConfig.quality) {
+    if (!/^scenes\/[a-z0-9-]+\/quality\/config\.json$/.test(sceneConfig.quality)) throw new Error('Invalid quality asset path');
+    const response = await fetch(sceneConfig.quality + '?v=manual-view-v1');
+    if (!response.ok) throw new Error('Could not load foreground quality configuration');
+    foregroundQuality = await response.json();
+    if (foregroundQuality.frames.length !== manifest.frames.length) throw new Error('Quality/frame count mismatch');
+    qualityBase = sceneConfig.quality.replace('config.json', '');
+    if (foregroundQuality.frames.some(e => !/^quality_\d+\.bin\.gz$/.test(e.file))) throw new Error('Invalid confidence filename');
+  }
   for (const entry of [manifest.background, ...manifest.frames]) nameToEntry.set(entry.file, entry);
   if (manifest.row) { STRIDE = manifest.row; setStride(STRIDE); }
 
@@ -731,8 +772,6 @@ async function loadScene() {
     fovY = manifest.camera.fovY;
     focalNorm = manifest.camera.focalNorm ?? focalNorm;
     focalNormY = manifest.camera.focalNormY ?? focalNorm;
-    CAM_LIMIT.zoomMin = manifest.camera.zoomMin ?? CAM_LIMIT.zoomMin;
-    CAM_LIMIT.zoomMax = manifest.camera.zoomMax ?? CAM_LIMIT.zoomMax;
     cam.target = manifest.camera.pivot.slice();
   } else {
     cam.target = [
@@ -748,20 +787,14 @@ async function loadScene() {
   baseDist = manifest.camera
     ? (manifest.camera.baseDist ?? Math.abs(manifest.camera.pivot[2]))
     : sceneSpan * 0.72;
-  if (manifest.camera) {
-    CAM_LIMIT.yaw = manifest.camera.yawLimit ?? CAM_LIMIT.yaw;
-    CAM_LIMIT.pitch = manifest.camera.pitchLimit ?? CAM_LIMIT.pitch;
-  }
-  zoom = 1;
 
   frameCount = manifest.frames.length;
-  frameLabel.textContent = 'frame 1 / ' + frameCount;
 
   /* Sort against the initial view so the first frames are ordered too. */
   updateEye();
   bgData = await grab(manifest.background.file, 'high');
   bgSorted = depthSort(bgData, STRIDE);
-  fgCache.set(0, depthSort(await grab(manifest.frames[0].file, 'high'), STRIDE, 0));
+  fgCache.set(0, await loadForegroundFrame(0, 'high'));
 
   statusEl.classList.add('hide');
   requestAnimationFrame(loop);
@@ -788,8 +821,9 @@ async function prefetch() {
       const i = pending.shift();
       if (fgCache.has(i)) continue;
       try {
-        fgCache.set(i, depthSort(await grab(manifest.frames[i].file, 'low'), STRIDE, i));
+        fgCache.set(i, await loadForegroundFrame(i, 'low'));
         barFill.style.width = (fgCache.size / frameCount * 100).toFixed(1) + '%';
+        document.getElementById('bar').hidden = fgCache.size === frameCount;
       } catch (_) {
         retry.push(i);
       }
@@ -806,15 +840,13 @@ function loop(now) {
   // Buffer the complete sequence before animation: substituting nearby poses
   // during loading produces repeated/skipped poses and looks like lost frames.
   if (playing && fgCache.size === frameCount && now - lastAdvance >= FRAME_MS) {
-    referenceStep = (referenceStep + 1) % sceneConfig.steps;
-    const next = referenceStep % frameCount;
+    const next = (frameIndex + 1) % frameCount;
+    referenceStep = next;
     lastAdvance += FRAME_MS;
     if (now - lastAdvance > FRAME_MS) lastAdvance = now;
     frameIndex = next;
-    frameLabel.textContent = 'frame ' + (frameIndex + 1) + ' / ' + frameCount;
   } else if (fgCache.size < frameCount) {
     lastAdvance = now;
-    frameLabel.textContent = 'buffering ' + fgCache.size + ' / ' + frameCount;
   }
   render();
   requestAnimationFrame(loop);
@@ -837,10 +869,11 @@ window.__splatInfo = () => ({
   cached: fgCache.size,
   span: sceneSpan,
   camera: { ...cam },
+  cameraEnvelope,
 });
-window.__splatSetCamera = (yaw, pitch, z) => {
-  cam.yaw = yaw; cam.pitch = pitch; zoom = z === undefined ? zoom : z;
-  resortVisible();
+window.__splatSetCamera = (x, y, z) => {
+  cam.offset = [x, y, z].map(v => Number.isFinite(Number(v)) ? Number(v) : 0);
+  clampUserCamera();
 };
 window.__splatSeek = (i) => {
   frameIndex = ((i % frameCount) + frameCount) % frameCount;

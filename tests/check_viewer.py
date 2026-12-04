@@ -12,12 +12,14 @@ import sys
 
 site = Path(__file__).resolve().parents[1]
 html = (site / 'assets/viewer/viewer.html').read_text()
+assert 'frameLabel' not in html, 'Frame count is still displayed in the HUD'
 source = re.search(r'<script type="module">(.*?)</script>', html, re.S).group(1)
 # Disable automatic network/GL startup; all tested functions remain unchanged.
 source = source.replace('initGL();\nloadScene().catch', 'Promise.resolve().catch')
 source += '''
 export function fixture(m,c,bg,frames,config) {
   sceneConfig=config; FRAME_MS=1000/config.fps;
+  configureCameraEnvelope();
   manifest=m; calibration=c; bounds.min=m.min; bounds.span=m.span;
   scaleRange=m.scaleRange; frameCount=m.frames.length; STRIDE=m.row;
   baseDist=m.camera.baseDist; cam.target=m.camera.pivot.slice(); updateEye();
@@ -38,7 +40,7 @@ export function check() {
   let checks=0;
   for(let cycle=0;cycle<3;cycle++) {
     for(let i=0;i<frameCount;i++) {
-      frameIndex=i; cam.yaw=cycle%2?0.045:-0.045; resortVisible();
+      frameIndex=i; cam.offset=[cycle%2?sceneConfig.lateral:-sceneConfig.lateral,0,0]; resortVisible();
       const fg=fgCache.get(i), count=mergeLayers(fg,i);
       let flagged=0;
       for(let j=0;j<count;j++) flagged+=mergedBuf[j*STRIDE+17]===1;
@@ -53,12 +55,15 @@ export function check() {
   let rejected=false;
   try { depthSort(fgCache.get(0),STRIDE); } catch { rejected=true; }
   if(!rejected) throw new Error('Invalid sort input was not rejected');
-  let uploads=0;
+  let uploads=0,draws=0;
   gl=new Proxy({COLOR_BUFFER_BIT:1,TRIANGLE_STRIP:2,
-    bufferData(){uploads++;}}, {get(o,k){return o[k]??(()=>{});}});
+    bufferData(){uploads++;},drawArraysInstanced(){draws++;}}, {get(o,k){return o[k]??(()=>{});}});
   frameIndex=0; render(); render(); render();
   if(uploads!==1) throw new Error('Unchanged frame was repeatedly uploaded');
-  cam.yaw=0.02; resortVisible(); render();
+  if(draws!==1) throw new Error('Unchanged frame was repeatedly drawn');
+  cam.offset=[0.02,0,0]; render();
+  if(draws!==2 || uploads!==1) throw new Error('Manual translation re-uploaded the point cloud');
+  resortVisible(); render();
   if(uploads!==2) throw new Error('New sort did not refresh the GPU buffer');
   for(const [width,height] of [[1280,800],[640,480],[720,1280]]) {
     window.innerWidth=width; window.innerHeight=height; resize();
@@ -69,12 +74,23 @@ export function check() {
   frameIndex=0; loop(1000);
   if(frameIndex!==0) throw new Error('Animation started before buffering');
   fgCache.set(frameCount-1,last);
+  for(const offset of [[100,100,100],[-100,100,-100],[0,0,100],[100,0,100]]) {
+    cam.offset=offset.slice(); updateEye();
+    if(Math.hypot(eye[0],eye[1])>cameraEnvelope.lateral+1e-9 ||
+       eye[2]<0 || eye[2]>cameraEnvelope.forward+1e-9 ||
+       Math.hypot(...eye)>cameraEnvelope.radius+1e-9)
+      throw new Error('User view exceeds the reference camera envelope');
+  }
+  cam.offset=[0,0,0]; updateEye();
+  const fixedCamera=JSON.stringify([eye,viewTarget]);
   for(let i=0;i<120;i++) {
     loop(1000+(i+1)*(FRAME_MS+0.1));
-    if(referenceStep!==(i+1)%120 || frameIndex!==referenceStep%frameCount)
-      throw new Error('Reference trajectory/foreground sequence mismatch');
+    if(frameIndex!==(i+1)%frameCount)
+      throw new Error('Foreground sequence skipped a frame');
+    if(JSON.stringify([eye,viewTarget])!==fixedCamera)
+      throw new Error('Playback moved the camera without user input');
   }
-  return {reSortChecks:checks,uploads,trajectorySteps:120};
+  return {reSortChecks:checks,uploads,playbackSteps:120,cameraFixed:true};
 }
 '''
 
@@ -101,10 +117,26 @@ const root=''' + json.dumps(str(site / 'assets/viewer') + '/') + ''';
 const dir=root+config.data;
 const m=JSON.parse(fs.readFileSync(dir+'manifest.json','utf8'));
 const c=JSON.parse(fs.readFileSync(root+config.calibration,'utf8'));
+const quality=config.quality?JSON.parse(fs.readFileSync(root+config.quality,'utf8')):null;
+const withQuality=(rows,entry)=>{
+  const i=m.frames.indexOf(entry);
+  if(!quality || i<0) return rows;
+  const qEntry=quality.frames[i];
+  const q=gunzipSync(fs.readFileSync(root+config.quality.replace('config.json','')+qEntry.file));
+  if(q.length!==entry.count || q.length!==qEntry.count) throw new Error('Quality/frame mismatch');
+  let changed=0;
+  for(let j=0;j<q.length;j++) {
+    if(q[j]===0) throw new Error('Invalid confidence encoding');
+    changed+=q[j]<255;
+    rows[j*entry.row+18]=q[j];
+  }
+  if(changed>entry.count*.01) throw new Error('Dense subject points were excessively attenuated');
+  return rows;
+};
 const binary=name=>{
   const bytes=new Uint8Array(name.endsWith('.gz')?gunzipSync(fs.readFileSync(dir+name)):fs.readFileSync(dir+name));
   const entry=[m.background,...m.frames].find(e=>e.file===name);
-  if(entry.layout!=='delta-columns') return bytes;
+  if(entry.layout!=='delta-columns') return withQuality(bytes,entry);
   const rows=new Uint8Array(bytes.length);
   for(let column=0;column<entry.row;column++) {
     let value=0;
@@ -113,7 +145,7 @@ const binary=name=>{
       rows[point*entry.row+column]=value;
     }
   }
-  return rows;
+  return withQuality(rows,entry);
 };
 viewer.fixture(m,c,binary(m.background.file),m.frames.map(f=>binary(f.file)),config);
 console.log(config.id,'regression checks passed:',viewer.check());

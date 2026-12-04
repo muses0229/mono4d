@@ -3,8 +3,8 @@
   "scenes": [
     {"id":"bed-shopping","label":"Bed shopping","data":"data/","calibration":"camera-calibration.json","aspect":1.7777777777777777,"fps":30,"steps":120,"lateral":0.05,"zoom":0.15,"poster":"../videos/compare-bed-shopping-demo.jpg"},
     {"id":"portrait-1b5553bf","label":"Boxing subject","data":"scenes/portrait-1b5553bf/data/","calibration":"scenes/portrait-1b5553bf/camera-calibration.json","cdnVersion":"66fc2bd","aspect":0.5689655172413793,"fps":30,"steps":120,"lateral":0.06,"zoom":0.2,"poster":"scenes/portrait-1b5553bf/poster.jpg"},
-    {"id":"phone-talk","label":"Phone talk","data":"scenes/phone-talk/data/","calibration":"scenes/phone-talk/camera-calibration.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.2,"zoom":0.2,"poster":"scenes/phone-talk/poster.jpg"},
-    {"id":"room-argue","label":"Room argue","data":"scenes/room-argue/data/","calibration":"scenes/room-argue/camera-calibration.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.2,"zoom":0.2,"poster":"scenes/room-argue/poster.jpg"},
-    {"id":"women-talk","label":"Women talk","data":"scenes/women-talk/data/","calibration":"scenes/women-talk/camera-calibration.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.1,"zoom":0.25,"poster":"scenes/women-talk/poster.jpg"}
+    {"id":"phone-talk","label":"Phone talk","data":"scenes/phone-talk/data/","calibration":"scenes/phone-talk/camera-calibration.json","quality":"scenes/phone-talk/quality/config.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.2,"zoom":0.2,"poster":"scenes/phone-talk/poster.jpg"},
+    {"id":"room-argue","label":"Room argue","data":"scenes/room-argue/data/","calibration":"scenes/room-argue/camera-calibration.json","quality":"scenes/room-argue/quality/config.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.2,"zoom":0.2,"poster":"scenes/room-argue/poster.jpg"},
+    {"id":"women-talk","label":"Women talk","data":"scenes/women-talk/data/","calibration":"scenes/women-talk/camera-calibration.json","quality":"scenes/women-talk/quality/config.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.1,"zoom":0.25,"poster":"scenes/women-talk/poster.jpg"}
   ]
 }

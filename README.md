@@ -124,7 +124,10 @@ git push -u origin main
 
 ## Interactive scenes
 
-The **Interactive 3D** tab has five selectable scenes. Direct viewer links accept
+The **Interactive 3D** tab has five selectable scenes. Playback animates the
+foreground only; the camera remains fixed until the user drags or scrolls.
+User camera displacement is bounded by the actual lateral, forward and maximum
+combined displacement of each scene's reference camera path. Direct viewer links accept
 an allowlisted `scene` ID, for example `assets/viewer/viewer.html?scene=phone-talk`.
 
 | Scene ID | Foreground frames | Reference size | Playback |
@@ -136,12 +139,24 @@ an allowlisted `scene` ID, for example `assets/viewer/viewer.html?scene=phone-ta
 | `women-talk` | 49 | 1280×720 | 15 fps |
 
 `assets/viewer/scene-catalog.json` selects each scene's aspect ratio, camera
-trajectory, playback rate, asset directory and immutable CDN commit. The four
+limits, playback rate, asset directory and immutable CDN commit. The four
 additional scenes use lossless per-column byte deltas followed by gzip. Their
 combined transport size is approximately 726 MB; all frames and gaussians are
 retained. Only the selected scene is loaded, and switching replaces the iframe
 to release the previous scene's buffers and outstanding requests. Animation
-starts after the full sequence has buffered.
+starts after the full sequence has buffered and loops through the complete
+foreground sequence without a separate 120-step camera reset. The viewer HUD
+does not display frame numbers.
+
+The three dialogue scenes additionally use per-point confidence sidecars under
+`scenes/<id>/quality/`. Only points with both unusually weak local 3D support
+and no nearby support in adjacent source frames have their opacity reduced.
+Dense surfaces and distant subjects are retained; no frames or packed point
+rows are removed. Regenerate these sidecars with:
+
+```bash
+python3 site/assets/viewer/build_foreground_quality.py
+```
 
 Generate the new datasets from the original case directories, from the workspace root:
 
