@@ -394,6 +394,19 @@ function mergeLayers(fg, fi) {
   return total;
 }
 
+/* Closest cached frame to `fi` in either direction, preferring the current one.
+   Returns undefined only if nothing is cached at all. */
+function nearestCachedFrame(fi) {
+  if (fgCache.has(fi)) return fi;
+  for (let d = 1; d < frameCount; d++) {
+    const a = (fi - d + frameCount) % frameCount;
+    if (fgCache.has(a)) return a;
+    const b = (fi + d) % frameCount;
+    if (fgCache.has(b)) return b;
+  }
+  return undefined;
+}
+
 /* ---------------------------------------------------------------- render */
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -453,18 +466,24 @@ function render() {
 
   /* The EWA covariance already yields the right footprint; a slight trim
      keeps the splats crisp instead of reading as a soft blob. */
-  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 0.92);
+  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 0.85);
   /* The foreground cloud is rebuilt per frame, so it carries a little
      high-frequency wobble. The stored alignment is a low-passed centroid
      correction: it removes that jitter while leaving the subject's real
      motion intact. It is applied only to foreground rows (aFg). */
-  const off = (manifest.align && manifest.align[frameIndex]) || [0, 0, 0];
+  /* If this frame's foreground has not arrived yet (a slow or failed fetch),
+     fall back to the nearest cached frame's foreground rather than drawing the
+     background alone — an empty foreground layer exposes the person-shaped hole
+     in the background cloud as a black void. */
+  const shown = nearestCachedFrame(frameIndex);
+  const alignIdx = shown === undefined ? frameIndex : shown;
+  const off = (manifest.align && manifest.align[alignIdx]) || [0, 0, 0];
   gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), off[0], off[1], off[2]);
 
   /* Both layers go out in one globally depth-sorted draw so foreground splats
      behind the laptop no longer bleed over it. */
-  const fg = fgCache.get(frameIndex);
-  const total = mergeLayers(fg, frameIndex);
+  const fg = shown === undefined ? null : fgCache.get(shown);
+  const total = mergeLayers(fg, alignIdx);
   upload(mergedBuf.subarray(0, total * STRIDE));
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, total);
 }
@@ -532,17 +551,30 @@ async function fetchJSON(name) {
   throw new Error('could not load ' + name);
 }
 
-/* Frames come from the CDN first; if that request fails the local copy is
-   used so the page still works when the CDN is blocked or offline. */
+/* jsDelivr rate-limits bursts and will intermittently answer a perfectly
+   valid file with 403 after a few thousand requests, so a single fetch is not
+   reliable for a 50-file payload. Retry a few times with a short backoff
+   before giving up, then fall back to the copy served next to the page. */
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function fetchOnce(url, priority) {
+  const res = await fetch(url, priority ? { priority } : undefined);
+  if (!res.ok) throw new Error(res.status + ' for ' + url);
+  return res.arrayBuffer();
+}
+
 async function grab(name, priority) {
-  const order = dataBase === CDN_DATA ? [CDN_DATA, DATA] : [DATA];
+  const bases = dataBase === CDN_DATA ? [CDN_DATA, DATA] : [DATA, CDN_DATA];
   let lastErr = null;
-  for (const base of order) {
-    try {
-      const res = await fetch(base + name, priority ? { priority } : undefined);
-      if (!res.ok) throw new Error(res.status + ' for ' + base + name);
-      return await res.arrayBuffer();
-    } catch (err) { lastErr = err; }
+  for (const base of bases) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        return await fetchOnce(base + name, priority);
+      } catch (err) {
+        lastErr = err;
+        await sleep(250 * (attempt + 1));
+      }
+    }
   }
   throw lastErr;
 }
@@ -614,12 +646,16 @@ async function loadScene() {
   prefetch();
 }
 
-const PRELOAD_LANES = 8;
+const PRELOAD_LANES = 4;
 
-/* Frames are independent files, so several are fetched in parallel. The
-   sequence is ~154 MB, so eight lanes keep the link busy without starving the
-   first frames that playback needs. */
+/* Frames are independent files, so several are fetched in parallel. Four lanes
+   keep the link busy without tripping the CDN's burst rate limit, which is
+   what made single fetches intermittently fail. A frame that still fails is
+   put back on the queue and retried on a later pass instead of being dropped:
+   a dropped frame would either stall playback or, worse, leave the foreground
+   missing so the person-shaped hole in the background shows through. */
 async function prefetch() {
+  const retry = [];
   const lane = async () => {
     while (pending.length) {
       const i = pending.shift();
@@ -627,27 +663,43 @@ async function prefetch() {
       try {
         fgCache.set(i, depthSort(await grab(manifest.frames[i].file, 'low'), STRIDE));
         barFill.style.width = (fgCache.size / frameCount * 100).toFixed(1) + '%';
-      } catch (_) { /* a failed frame is retried on demand by the loop */ }
+      } catch (_) {
+        retry.push(i);
+      }
     }
   };
   await Promise.all(Array.from({ length: PRELOAD_LANES }, lane));
+  if (retry.length) {
+    pending.push(...retry);
+    setTimeout(prefetch, 1500);
+  }
 }
+
+let stalledSince = 0;
 
 function loop(now) {
   if (playing && now - lastAdvance > FRAME_MS) {
-    /* Only step forward when the next frame is already in memory: advancing
-       past an unloaded frame would blank the foreground for that tick. */
+    /* Prefer stepping only when the next frame is resident, so playback never
+       blanks. render() falls back to the nearest cached frame, so if a frame
+       is genuinely unavailable after a short grace period we still advance
+       instead of freezing; the retry queue keeps trying to fill it in. */
     const next = (frameIndex + 1) % frameCount;
-    if (fgCache.has(next)) {
+    const ready = fgCache.has(next) || fgCache.size >= frameCount;
+    if (ready) {
+      stalledSince = 0;
       lastAdvance = now;
       frameIndex = next;
       frameLabel.textContent = 'frame ' + (frameIndex + 1) + ' / ' + frameCount;
-    } else if (fgCache.size < frameCount) {
-      lastAdvance = now;                 // wait, do not spin the timer
-    } else {
-      lastAdvance = now;
-      frameIndex = next;
-      frameLabel.textContent = 'frame ' + (frameIndex + 1) + ' / ' + frameCount;
+    } else if (fgCache.size > 0) {
+      if (!stalledSince) stalledSince = now;
+      if (now - stalledSince > 800) {
+        stalledSince = 0;
+        lastAdvance = now;
+        frameIndex = next;
+        frameLabel.textContent = 'frame ' + (frameIndex + 1) + ' / ' + frameCount;
+      } else {
+        lastAdvance = now;
+      }
     }
   }
   render();
