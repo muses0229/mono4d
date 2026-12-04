@@ -58,13 +58,15 @@ const DATA_VER = 'de38c9f';
 const CDN_DATA = 'https://cdn.jsdelivr.net/gh/muses0229/mono4d@' + DATA_VER + '/assets/viewer/data/';
 let dataBase = DATA;
 let STRIDE = 20;                      // row size, taken from the manifest at load time
-const FRAME_MS = 1000 / 24;
+const FRAME_MS = 1000 / 30;
 
 let gl, prog, vao, instBuf;
 let manifest = null, bgData = null;
+let calibration = null;
 let bgSorted = { data: null, z: null };   // background in far-to-near order
 const fgCache = new Map();
 let frameIndex = 0, frameCount = 1, playing = true;
+let referenceStep = 0, viewTarget = [0, 0, 0];
 let lastAdvance = 0;
 
 const cam = { yaw: 0, pitch: 0, dist: 4, target: [0, 0, 0] };
@@ -151,6 +153,10 @@ uniform vec2 uScaleRange;
 uniform float uSizeMul;
 uniform float uMaxPx;
 uniform vec3 uPosOffset;
+uniform mat4 uFgCamera;
+uniform vec3 uFgMeanScale;
+uniform vec3 uInverseExportScale;
+uniform vec3 uInverseRenderScale;
 
 out vec4 vColor;
 out vec2 vLocal;      // pixel offset from the splat centre
@@ -160,10 +166,21 @@ vec3 qrot(vec4 q, vec3 v) {
   return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
 }
 
+vec3 recoverAxis(vec3 axis, float scale) {
+  if (aFg > 0.5) {
+    vec3 cameraAxis = mat3(uFgCamera) * axis;
+    float stretch = length(cameraAxis / scale * uInverseExportScale);
+    return cameraAxis / max(stretch, 1e-9) * uInverseRenderScale;
+  }
+  // dyn_ndc_to_world scales every exported axis, including z. The reference
+  // unprojects covariance with z unchanged, so restore its depth-axis extent.
+  return axis / uInverseRenderScale.x * uInverseRenderScale;
+}
+
 void main() {
-  /* Only foreground rows receive the per-frame alignment shift, so both
-     layers can share one depth-sorted draw call. */
+  /* Restore exported foreground coordinates to the reference render camera. */
   vec3 pos = uBoundsMin + aPos * uBoundsSpan + uPosOffset * aFg;
+  if (aFg > 0.5) pos = (uFgCamera * vec4(pos, 1.0)).xyz * uFgMeanScale;
   vec4 viewPos = uView * vec4(pos, 1.0);
   if (viewPos.z > -0.05) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -175,12 +192,14 @@ void main() {
 
   /* World-space covariance C = R S S^T R^T. Project it with the Jacobian J of
      the perspective map to get the 2x2 screen covariance C' = J C J^T. */
-  vec3 sc = exp(uScaleRange.x + aScale * (uScaleRange.y - uScaleRange.x));
-  vec4 q = normalize(aRot * 2.0 - 1.0);
+  vec3 sc = exp(uScaleRange.x + aScale * (uScaleRange.y - uScaleRange.x)) * uSizeMul;
+  // PLY stores wxyz; qrot expects xyzw. Undo the packer's q * 127 + 128.
+  vec4 packedQ = (aRot * 255.0 - 128.0) / 127.0;
+  vec4 q = normalize(packedQ.yzwx);
   mat3 rotView = mat3(uView);
-  vec3 a0 = rotView * qrot(q, vec3(sc.x, 0.0, 0.0));
-  vec3 a1 = rotView * qrot(q, vec3(0.0, sc.y, 0.0));
-  vec3 a2 = rotView * qrot(q, vec3(0.0, 0.0, sc.z));
+  vec3 a0 = rotView * recoverAxis(qrot(q, vec3(sc.x, 0.0, 0.0)), sc.x);
+  vec3 a1 = rotView * recoverAxis(qrot(q, vec3(0.0, sc.y, 0.0)), sc.y);
+  vec3 a2 = rotView * recoverAxis(qrot(q, vec3(0.0, 0.0, sc.z)), sc.z);
 
   vec3 vp = viewPos.xyz;
   /* Rows of the Jacobian of the perspective map at this point. */
@@ -204,7 +223,7 @@ void main() {
   float lam = max(mid + disc, 1e-9);     // major eigenvalue
   float radius = 3.0 * sqrt(lam);
 
-  vec2 offset = aCorner * radius * uSizeMul;
+  vec2 offset = aCorner * radius;
   float maxPx = uMaxPx;
   float len = length(offset);
   if (len > maxPx) offset *= maxPx / len;
@@ -304,7 +323,6 @@ function setStride(stride) {
 }
 
 function upload(bytes) {
-  if (bytes instanceof Uint8Array) bytes = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
   gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.DYNAMIC_DRAW);
   gl.bindVertexArray(vao);
@@ -314,29 +332,44 @@ function upload(bytes) {
    small envelope, so one pass at load time is enough and playback stays free.
    Positions are uint16 in the row's first six bytes, which lets a counting
    sort run in O(n) instead of a comparison sort over a million rows. */
-function depthSort(input, stride) {
+function depthSort(input, stride, frame = null) {
+  if (!(input instanceof ArrayBuffer) && !(input instanceof Uint8Array)) {
+    throw new TypeError('depthSort requires packed binary rows');
+  }
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (!bytes.byteLength || bytes.byteLength % stride !== 0) {
+    throw new Error('Empty or truncated splat data');
+  }
   const n = bytes.byteLength / stride;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const zs = new Float32Array(n);
   let lo = Infinity, hi = -Infinity;
-  const spanZ = bounds.span[2], minZ = bounds.min[2];
-  const dz = cam.target[2] - eye[2];
-  const dx = cam.target[0] - eye[0];
-  const dy = cam.target[1] - eye[1];
+  const spanZ = bounds.span[2];
+  const dz = viewTarget[2] - eye[2];
+  const dx = viewTarget[0] - eye[0];
+  const dy = viewTarget[1] - eye[1];
   const len = Math.hypot(dx, dy, dz) || 1;
   const fz = dz / len, fx = dx / len, fy = dy / len;
   for (let i = 0; i < n; i++) {
     const o = i * stride;
-    const x = bounds.min[0] + view.getUint16(o, true) / 65535 * bounds.span[0];
-    const y = bounds.min[1] + view.getUint16(o + 2, true) / 65535 * bounds.span[1];
-    const z = bounds.min[2] + view.getUint16(o + 4, true) / 65535 * spanZ;
-    const d = (x - eye[0]) * fx + (y - eye[1]) * fy + (z - eye[2]) * fz;
+    let x = bounds.min[0] + view.getUint16(o, true) / 65535 * bounds.span[0];
+    let y = bounds.min[1] + view.getUint16(o + 2, true) / 65535 * bounds.span[1];
+    let z = bounds.min[2] + view.getUint16(o + 4, true) / 65535 * spanZ;
+    if (frame !== null && calibration) {
+      const { worldToCamera: m, meanScale: s } = calibration.frames[frame];
+      const tx = m[0]*x + m[4]*y + m[8]*z + m[12];
+      const ty = m[1]*x + m[5]*y + m[9]*z + m[13];
+      const tz = m[2]*x + m[6]*y + m[10]*z + m[14];
+      x = tx*s[0]; y = ty*s[1]; z = tz;
+    }
+    // Omitting the common eye translation keeps cached depths comparable
+    // while the reference's translation-only camera path plays.
+    const d = x * fx + y * fy + z * fz;
     zs[i] = d;
     if (d < lo) lo = d;
     if (d > hi) hi = d;
   }
-  if (!(hi > lo)) return { data: bytes, z: zs };
+  if (!(hi > lo)) return { data: bytes, z: zs, generation: sortGeneration };
   const BUCKETS = 4096;
   const scale = (BUCKETS - 1) / (hi - lo);
   const counts = new Uint32Array(BUCKETS + 1);
@@ -356,7 +389,7 @@ function depthSort(input, stride) {
     out.set(row.subarray(i * stride, i * stride + stride), dst);
     outZ[slot] = zs[i];
   }
-  return { data: out, z: outZ };
+  return { data: out, z: outZ, generation: sortGeneration };
 }
 
 /* Merge two far-to-near sorted layers into one stream so a single draw call
@@ -364,45 +397,51 @@ function depthSort(input, stride) {
    what let foreground splats that sit behind the laptop paint over it; an O(n)
    two-pointer merge keeps the ordering correct without re-sorting per frame. */
 let mergedBuf = null, mergedCount = -1, mergedFrame = -2;
+let sortGeneration = 0, mergedFg = null, uploadedFg = null;
+let uploadedFrame = -2, uploadedGeneration = -1;
 function mergeLayers(fg, fi) {
   /* Audio-like reuse: the merged order only changes when the foreground frame
      (or the camera sort) changes, so cache it instead of rebuilding every rAF. */
-  if (fi === mergedFrame && mergedCount > 0) return mergedCount;
+  if (fi === mergedFrame && fg === mergedFg && mergedCount > 0) return mergedCount;
   const bg = bgSorted.data, bgZ = bgSorted.z;
   const bgN = bg.length / STRIDE;
   const fgData = fg ? fg.data : null, fgZ = fg ? fg.z : null;
   const fgN = fgData ? fgData.length / STRIDE : 0;
   const total = bgN + fgN;
   const need = total * STRIDE;
-  if (!mergedBuf || mergedBuf.byteLength !== need) mergedBuf = new Uint8Array(need);
-  const out = mergedBuf, row = new Uint8Array(STRIDE);
+  if (!mergedBuf || mergedBuf.byteLength < need) mergedBuf = new Uint8Array(need);
+  // Five 32-bit words per row. Avoid allocating a million subarray views at
+  // each animation step; those allocations caused garbage-collection stalls.
+  const out = new Uint32Array(mergedBuf.buffer);
+  const bgWords = new Uint32Array(bg.buffer, bg.byteOffset, bg.byteLength / 4);
+  const fgWords = fgData ? new Uint32Array(fgData.buffer, fgData.byteOffset, fgData.byteLength / 4) : null;
+  const copyRow = (words, row, target, isForeground) => {
+    const src = row * 5, dst = target * 5;
+    out[dst] = words[src]; out[dst+1] = words[src+1];
+    out[dst+2] = words[src+2]; out[dst+3] = words[src+3];
+    out[dst+4] = (words[src+4] & 0xffff00ff) | (isForeground ? 0x100 : 0);
+  };
   let i = 0, j = 0, k = 0;
   while (i < bgN && j < fgN) {
-    let src;
-    if (bgZ[i] >= fgZ[j]) { src = bg.subarray(i * STRIDE, i * STRIDE + STRIDE); i++; row[17] = 0; }
-    else { src = fgData.subarray(j * STRIDE, j * STRIDE + STRIDE); j++; row[17] = 1; }
-    out.set(src, k * STRIDE);
-    if (row[17]) out[k * STRIDE + 17] = 1;
+    if (bgZ[i] >= fgZ[j]) copyRow(bgWords, i++, k, false);
+    else copyRow(fgWords, j++, k, true);
     k++;
   }
-  while (i < bgN) { out.set(bg.subarray(i * STRIDE, i * STRIDE + STRIDE), k * STRIDE); i++; k++; }
-  while (j < fgN) {
-    out.set(fgData.subarray(j * STRIDE, j * STRIDE + STRIDE), k * STRIDE);
-    out[k * STRIDE + 17] = 1; j++; k++;
-  }
-  mergedFrame = fi; mergedCount = total;
+  while (i < bgN) copyRow(bgWords, i++, k++, false);
+  while (j < fgN) copyRow(fgWords, j++, k++, true);
+  mergedFrame = fi; mergedFg = fg; mergedCount = total;
   return total;
 }
 
 /* Closest cached frame to `fi` in either direction, preferring the current one.
    Returns undefined only if nothing is cached at all. */
 function nearestCachedFrame(fi) {
-  if (fgCache.has(fi)) return fi;
+  if (fgCache.get(fi)?.data?.byteLength) return fi;
   for (let d = 1; d < frameCount; d++) {
     const a = (fi - d + frameCount) % frameCount;
-    if (fgCache.has(a)) return a;
+    if (fgCache.get(a)?.data?.byteLength) return a;
     const b = (fi + d) % frameCount;
-    if (fgCache.has(b)) return b;
+    if (fgCache.get(b)?.data?.byteLength) return b;
   }
   return undefined;
 }
@@ -410,8 +449,16 @@ function nearestCachedFrame(fi) {
 /* ---------------------------------------------------------------- render */
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
-  const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+  // Keep the reference's 16:9 image even in fullscreen or a differently sized iframe.
+  const cssW = Math.min(window.innerWidth, window.innerHeight * 16 / 9);
+  const cssH = cssW * 9 / 16;
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = cssH + 'px';
+  canvas.style.position = 'absolute';
+  canvas.style.left = (window.innerWidth - cssW) / 2 + 'px';
+  canvas.style.top = (window.innerHeight - cssH) / 2 + 'px';
+  const w = Math.max(1, Math.round(cssW * dpr));
+  const h = Math.max(1, Math.round(cssH * dpr));
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
     canvas.height = h;
@@ -433,6 +480,14 @@ function updateEye() {
     cam.target[1] + d * sy,
     cam.target[2] - d * cy * ct,
   ];
+  // infer_dyn.py: four 30-step translation segments, each using linspace(0,1).
+  const phase = 2 * Math.PI * (referenceStep % 30) / 29;
+  const lateral = 0.05 * Math.sin(phase);
+  const offset = [Math.floor(referenceStep / 30) % 2 === 0 ? lateral : 0,
+                  Math.floor(referenceStep / 30) % 2 === 1 ? lateral : 0,
+                  0.15 * (1 - Math.cos(phase)) / 2];
+  eye = eye.map((v, i) => v + offset[i]);
+  viewTarget = cam.target.map((v, i) => v + offset[i]);
 }
 
 function render() {
@@ -441,7 +496,7 @@ function render() {
   gl.clear(gl.COLOR_BUFFER_BIT);
 
   updateEye();
-  const view = lookAt(eye, cam.target, [0, -1, 0]);
+  const view = lookAt(eye, viewTarget, [0, -1, 0]);
   /* The dataset was reconstructed at a single square resolution with one focal
      length in pixels. The reference clip stretches that square onto the 16:9
      frame, so the pixel focal lengths are focalNorm * width and focalNorm *
@@ -464,27 +519,38 @@ function render() {
      to the camera from covering the frame. */
   gl.uniform1f(gl.getUniformLocation(prog, 'uMaxPx'), Math.min(w, h) * 0.15);
 
-  /* The EWA covariance already yields the right footprint; a slight trim
-     keeps the splats crisp instead of reading as a soft blob. */
-  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 0.85);
-  /* The foreground cloud is rebuilt per frame, so it carries a little
-     high-frequency wobble. The stored alignment is a low-passed centroid
-     correction: it removes that jitter while leaving the subject's real
-     motion intact. It is applied only to foreground rows (aFg). */
+  /* Match the reference covariance without arbitrary size inflation or clipping. */
+  gl.uniform1f(gl.getUniformLocation(prog, 'uSizeMul'), 1.0);
   /* If this frame's foreground has not arrived yet (a slow or failed fetch),
      fall back to the nearest cached frame's foreground rather than drawing the
      background alone — an empty foreground layer exposes the person-shaped hole
      in the background cloud as a black void. */
   const shown = nearestCachedFrame(frameIndex);
   const alignIdx = shown === undefined ? frameIndex : shown;
-  const off = (manifest.align && manifest.align[alignIdx]) || [0, 0, 0];
+  // The reference renders the reconstructed coordinates without viewer-added shifts.
+  const off = [0, 0, 0];
   gl.uniform3f(gl.getUniformLocation(prog, 'uPosOffset'), off[0], off[1], off[2]);
+  const frameCamera = calibration.frames[alignIdx];
+  gl.uniformMatrix4fv(gl.getUniformLocation(prog, 'uFgCamera'), false, frameCamera.worldToCamera);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uFgMeanScale'), frameCamera.meanScale);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uInverseExportScale'), frameCamera.inverseExportScale);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uInverseRenderScale'), calibration.inverseRenderScale);
 
   /* Both layers go out in one globally depth-sorted draw so foreground splats
      behind the laptop no longer bleed over it. */
-  const fg = shown === undefined ? null : fgCache.get(shown);
+  if (shown === undefined) return;
+  let fg = fgCache.get(shown);
+  if (fg.generation !== sortGeneration) {
+    fg = depthSort(fg.data, STRIDE, shown);
+    fgCache.set(shown, fg);
+  }
   const total = mergeLayers(fg, alignIdx);
-  upload(mergedBuf.subarray(0, total * STRIDE));
+  if (uploadedFrame !== alignIdx || uploadedGeneration !== sortGeneration || mergedFg !== uploadedFg) {
+    upload(mergedBuf.subarray(0, total * STRIDE));
+    uploadedFrame = alignIdx;
+    uploadedGeneration = sortGeneration;
+    uploadedFg = fg;
+  }
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, total);
 }
 
@@ -532,10 +598,11 @@ function scheduleSort() {
 function resortVisible() {
   if (!manifest || !bgData) return;
   updateEye();
+  sortGeneration++;
   bgSorted = depthSort(bgData, STRIDE);
   mergedFrame = -2;                    // background order changed, rebuild merge
   const cur = fgCache.get(frameIndex);
-  if (cur) fgCache.set(frameIndex, depthSort(cur, STRIDE));
+  if (cur?.data?.byteLength) fgCache.set(frameIndex, depthSort(cur.data, STRIDE, frameIndex));
 }
 
 /* --------------------------------------------------------------- loading */
@@ -551,17 +618,27 @@ async function fetchJSON(name) {
   throw new Error('could not load ' + name);
 }
 
-/* jsDelivr rate-limits bursts and will intermittently answer a perfectly
-   valid file with 403 after a few thousand requests, so a single fetch is not
-   reliable for a 50-file payload. Retry a few times with a short backoff
-   before giving up, then fall back to the copy served next to the page. */
+/* Requests may fail or time out. Retry with backoff and use the same-origin
+   copy when the CDN is unavailable. */
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 async function fetchOnce(url, priority) {
-  const res = await fetch(url, priority ? { priority } : undefined);
-  if (!res.ok) throw new Error(res.status + ' for ' + url);
-  return res.arrayBuffer();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const res = await fetch(url, { signal: controller.signal, ...(priority ? { priority } : {}) });
+    if (!res.ok) throw new Error(res.status + ' for ' + url);
+    const bytes = await res.arrayBuffer();
+    const entry = nameToEntry.get(url.split('/').pop());
+    if (entry && bytes.byteLength !== entry.count * entry.row) {
+      throw new Error('Truncated splat payload: ' + url);
+    }
+    return bytes;
+  } finally {
+    clearTimeout(timer);
+  }
 }
+const nameToEntry = new Map();
 
 async function grab(name, priority) {
   const bases = dataBase === CDN_DATA ? [CDN_DATA, DATA] : [DATA, CDN_DATA];
@@ -581,6 +658,12 @@ async function grab(name, priority) {
 
 async function loadScene() {
   manifest = await fetchJSON('manifest.json');
+  const cameraResponse = await fetch('camera-calibration.json?v=reference-camera-v1');
+  if (!cameraResponse.ok) throw new Error('Could not load export camera calibration');
+  calibration = await cameraResponse.json();
+  if (calibration.frames.length !== manifest.frames.length) throw new Error('Camera/frame count mismatch');
+  if (manifest.row !== 20) throw new Error('This viewer requires 20-byte packed splats');
+  for (const entry of [manifest.background, ...manifest.frames]) nameToEntry.set(entry.file, entry);
   if (manifest.row) { STRIDE = manifest.row; setStride(STRIDE); }
 
   bounds.min = manifest.min;
@@ -634,7 +717,7 @@ async function loadScene() {
   updateEye();
   bgData = await grab(manifest.background.file, 'high');
   bgSorted = depthSort(bgData, STRIDE);
-  fgCache.set(0, depthSort(await grab(manifest.frames[0].file, 'high'), STRIDE));
+  fgCache.set(0, depthSort(await grab(manifest.frames[0].file, 'high'), STRIDE, 0));
 
   statusEl.classList.add('hide');
   requestAnimationFrame(loop);
@@ -661,7 +744,7 @@ async function prefetch() {
       const i = pending.shift();
       if (fgCache.has(i)) continue;
       try {
-        fgCache.set(i, depthSort(await grab(manifest.frames[i].file, 'low'), STRIDE));
+        fgCache.set(i, depthSort(await grab(manifest.frames[i].file, 'low'), STRIDE, i));
         barFill.style.width = (fgCache.size / frameCount * 100).toFixed(1) + '%';
       } catch (_) {
         retry.push(i);
@@ -675,32 +758,19 @@ async function prefetch() {
   }
 }
 
-let stalledSince = 0;
-
 function loop(now) {
-  if (playing && now - lastAdvance > FRAME_MS) {
-    /* Prefer stepping only when the next frame is resident, so playback never
-       blanks. render() falls back to the nearest cached frame, so if a frame
-       is genuinely unavailable after a short grace period we still advance
-       instead of freezing; the retry queue keeps trying to fill it in. */
-    const next = (frameIndex + 1) % frameCount;
-    const ready = fgCache.has(next) || fgCache.size >= frameCount;
-    if (ready) {
-      stalledSince = 0;
-      lastAdvance = now;
-      frameIndex = next;
-      frameLabel.textContent = 'frame ' + (frameIndex + 1) + ' / ' + frameCount;
-    } else if (fgCache.size > 0) {
-      if (!stalledSince) stalledSince = now;
-      if (now - stalledSince > 800) {
-        stalledSince = 0;
-        lastAdvance = now;
-        frameIndex = next;
-        frameLabel.textContent = 'frame ' + (frameIndex + 1) + ' / ' + frameCount;
-      } else {
-        lastAdvance = now;
-      }
-    }
+  // Buffer the complete sequence before animation: substituting nearby poses
+  // during loading produces repeated/skipped poses and looks like lost frames.
+  if (playing && fgCache.size === frameCount && now - lastAdvance >= FRAME_MS) {
+    referenceStep = (referenceStep + 1) % 120;
+    const next = referenceStep % frameCount;
+    lastAdvance += FRAME_MS;
+    if (now - lastAdvance > FRAME_MS) lastAdvance = now;
+    frameIndex = next;
+    frameLabel.textContent = 'frame ' + (frameIndex + 1) + ' / ' + frameCount;
+  } else if (fgCache.size < frameCount) {
+    lastAdvance = now;
+    frameLabel.textContent = 'buffering ' + fgCache.size + ' / ' + frameCount;
   }
   render();
   requestAnimationFrame(loop);
@@ -713,9 +783,10 @@ loadScene().catch((err) => {
   console.error(err);
 });
 
-window.__splatReady = () => !!manifest && !!bgData;
+window.__splatReady = () => !!manifest && !!bgSorted.data && !!fgCache.get(0)?.data?.byteLength;
 window.__splatInfo = () => ({
   frames: frameCount,
+  referenceStep,
   frameIndex,
   bg: manifest ? manifest.background.count : 0,
   cached: fgCache.size,
@@ -724,9 +795,17 @@ window.__splatInfo = () => ({
 });
 window.__splatSetCamera = (yaw, pitch, z) => {
   cam.yaw = yaw; cam.pitch = pitch; zoom = z === undefined ? zoom : z;
+  resortVisible();
 };
-window.__splatSeek = (i) => { frameIndex = i % frameCount; };
+window.__splatSeek = (i) => {
+  frameIndex = ((i % frameCount) + frameCount) % frameCount;
+  referenceStep = 0; // canonical camera for inspecting an individual cloud
+};
 window.__splatPause = () => { playing = false; };
+window.__splatReferenceSeek = (step) => {
+  referenceStep = ((step % 120) + 120) % 120;
+  frameIndex = referenceStep % frameCount;
+};
 </script>
 </body>
 </html>
