@@ -120,5 +120,37 @@ git push -u origin main
   when they approach the viewport.
 * Controls respect `prefers-reduced-motion`; all interactive elements are keyboard reachable,
   and the lightbox closes with `Escape`.
-* Total page weight ≈ 49 MB, dominated by the demo clips (19 MB) and the paper PDF (25 MB).
-  Drop or re-encode the `compare-*` clips if you need a lighter page.
+* Interactive point-cloud data is loaded on demand, separately from the paper and video assets.
+
+## Interactive scenes
+
+The **Interactive 3D** tab has five selectable scenes. Direct viewer links accept
+an allowlisted `scene` ID, for example `assets/viewer/viewer.html?scene=phone-talk`.
+
+| Scene ID | Foreground frames | Reference size | Playback |
+| --- | ---: | --- | --- |
+| `bed-shopping` | 49 | 1280×720 | 30 fps |
+| `portrait-1b5553bf` | 121 | 528×928 | 30 fps |
+| `phone-talk` | 49 | 1280×720 | 15 fps |
+| `room-argue` | 49 | 1280×720 | 15 fps |
+| `women-talk` | 49 | 1280×720 | 15 fps |
+
+`assets/viewer/scene-catalog.json` selects each scene's aspect ratio, camera
+trajectory, playback rate, asset directory and immutable CDN commit. The four
+additional scenes use lossless per-column byte deltas followed by gzip. Their
+combined transport size is approximately 726 MB; all frames and gaussians are
+retained. Only the selected scene is loaded, and switching replaces the iframe
+to release the previous scene's buffers and outstanding requests. Animation
+starts after the full sequence has buffered.
+
+Generate the new datasets from the original case directories, from the workspace root:
+
+```bash
+python3 site/assets/viewer/build_scenes.py portrait-1b5553bf phone-talk room-argue women-talk
+python3 site/tests/check_viewer.py bed-shopping portrait-1b5553bf phone-talk room-argue women-talk
+```
+
+Generation requires NumPy and FFmpeg; regression checks require Node.js. The
+builder reads the original PLYs, camera files and reference clips without editing
+them. After committing new payloads, set their `cdnVersion` entries to that
+immutable data commit before publishing the page update.

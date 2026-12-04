@@ -180,20 +180,45 @@
       var first = thumbsOf(group)[0];
       if (first) select(first, false);
       if (stage) stage.pause();
+      if (splatBooted && splatFrame && splatFrame.contentWindow) {
+        splatFrame.contentWindow.postMessage({ type: 'mono4d-viewer-playback', playing: group === '3d' }, window.location.origin);
+      }
     }
 
     var splatFrame = document.getElementById('splatFrame');
     var splatVeil = document.getElementById('splatVeil');
     var splatBooted = false;
+    var splatScene = 'bed-shopping';
+    var splatChoices = Array.prototype.slice.call(root.querySelectorAll('[data-splat-scene]'));
+    var sceneAspects = { 'bed-shopping': 16 / 9, 'portrait-1b5553bf': 528 / 928,
+      'phone-talk': 16 / 9, 'room-argue': 16 / 9, 'women-talk': 16 / 9 };
 
     function bootSplat() {
       if (splatBooted || !splatFrame) return;
       splatBooted = true;
-      splatFrame.src = splatFrame.getAttribute('data-src');
+      splatFrame.src = splatFrame.getAttribute('data-src') + '&scene=' + encodeURIComponent(splatScene);
     }
 
+    splatChoices.forEach(function (button) {
+      button.addEventListener('click', function () {
+        var id = button.getAttribute('data-splat-scene');
+        if (!Object.prototype.hasOwnProperty.call(sceneAspects, id) || id === splatScene) return;
+        splatScene = id;
+        splatChoices.forEach(function (choice) { choice.setAttribute('aria-pressed', choice === button ? 'true' : 'false'); });
+        var container = splatFrame.parentElement;
+        container.style.aspectRatio = String(sceneAspects[id]);
+        container.classList.toggle('is-portrait', sceneAspects[id] < 1);
+        splatVeil.classList.remove('hide');
+        // Reload the iframe to cancel the previous scene's requests and release
+        // its CPU/GPU buffers rather than keeping several large scenes alive.
+        splatBooted = false;
+        bootSplat();
+      });
+    });
+
     window.addEventListener('message', function (event) {
-      if (event.data && event.data.type === 'mono4d-viewer-ready' && splatVeil) {
+      if (event.source === splatFrame.contentWindow && event.origin === window.location.origin &&
+          event.data && event.data.type === 'mono4d-viewer-ready' && event.data.scene === splatScene && splatVeil) {
         splatVeil.classList.add('hide');
       }
     });

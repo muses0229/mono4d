@@ -244,11 +244,18 @@ caption, .tbl-cap {
 .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
 
 /* ---------------- interactive 3D viewer ---------------- */
+.dg-splat-cases { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 0 0 16px; }
+.dg-splat-case { padding: 5px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: var(--ink); cursor: pointer; font: inherit; }
+.dg-splat-case img { display: block; width: 100%; height: 76px; object-fit: cover; border-radius: 6px; }
+.dg-splat-case span { display: block; margin-top: 6px; font-size: .78rem; }
+.dg-splat-case[aria-pressed="true"] { border-color: #4a5bf5; box-shadow: 0 0 0 2px rgba(74,91,245,.16); }
+.dg-splat-case:focus-visible { outline: 2px solid #4a5bf5; outline-offset: 3px; }
 .dg-3d {
   position: relative; border-radius: var(--radius); overflow: hidden;
   border: 1px solid var(--line); background: #0c0f16;
   box-shadow: var(--shadow-md); aspect-ratio: 16 / 9;
 }
+.dg-3d.is-portrait { max-width: 420px; margin-inline: auto; }
 .dg-3d iframe { display: block; width: 100%; height: 100%; border: 0; }
 .dg-3d-veil {
   position: absolute; inset: 0; display: grid; place-items: center;
@@ -258,6 +265,7 @@ caption, .tbl-cap {
 .dg-3d-veil.hide { opacity: 0; }
 @media (max-width: 700px) {
   .dg-3d { aspect-ratio: 16 / 9; }
+  .dg-splat-cases { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
 /* ---------------- demo gallery: stage + thumbnails ---------------- */

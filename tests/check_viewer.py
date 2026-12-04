@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import tempfile
+import sys
 
 site = Path(__file__).resolve().parents[1]
 html = (site / 'assets/viewer/viewer.html').read_text()
@@ -15,7 +16,8 @@ source = re.search(r'<script type="module">(.*?)</script>', html, re.S).group(1)
 # Disable automatic network/GL startup; all tested functions remain unchanged.
 source = source.replace('initGL();\nloadScene().catch', 'Promise.resolve().catch')
 source += '''
-export function fixture(m,c,bg,frames) {
+export function fixture(m,c,bg,frames,config) {
+  sceneConfig=config; FRAME_MS=1000/config.fps;
   manifest=m; calibration=c; bounds.min=m.min; bounds.span=m.span;
   scaleRange=m.scaleRange; frameCount=m.frames.length; STRIDE=m.row;
   baseDist=m.camera.baseDist; cam.target=m.camera.pivot.slice(); updateEye();
@@ -60,7 +62,7 @@ export function check() {
   if(uploads!==2) throw new Error('New sort did not refresh the GPU buffer');
   for(const [width,height] of [[1280,800],[640,480],[720,1280]]) {
     window.innerWidth=width; window.innerHeight=height; resize();
-    if(Math.abs(canvas.width/canvas.height-16/9)>0.005)
+    if(Math.abs(canvas.width/canvas.height-sceneConfig.aspect)>0.005)
       throw new Error('Canvas aspect ratio differs from reference');
   }
   const last=fgCache.get(frameCount-1); fgCache.delete(frameCount-1);
@@ -68,7 +70,7 @@ export function check() {
   if(frameIndex!==0) throw new Error('Animation started before buffering');
   fgCache.set(frameCount-1,last);
   for(let i=0;i<120;i++) {
-    loop(1040+i*34);
+    loop(1000+(i+1)*(FRAME_MS+0.1));
     if(referenceStep!==(i+1)%120 || frameIndex!==referenceStep%frameCount)
       throw new Error('Reference trajectory/foreground sequence mismatch');
   }
@@ -82,18 +84,38 @@ with tempfile.TemporaryDirectory(prefix='mono4d-viewer-') as temporary:
     module.write_text(source)
     subprocess.run(['node', '--check', str(module)], check=True)
     runner = directory / 'check.mjs'
-    runner.write_text('''
+    catalog=json.loads((site/'assets/viewer/scene-catalog.json').read_text())
+    selected=[s for s in catalog['scenes'] if s['id'] in (sys.argv[1:] or ['bed-shopping'])]
+    if not selected: raise ValueError('Unknown scene')
+    for scene in selected:
+        runner.write_text('''
 import fs from 'node:fs';
+import {gunzipSync} from 'node:zlib';
 const element={style:{},classList:{add(){},remove(){}},addEventListener(){}};
 globalThis.document={getElementById(){return element;}};
-globalThis.window={innerWidth:960,innerHeight:600,devicePixelRatio:1};
+globalThis.window={innerWidth:960,innerHeight:600,devicePixelRatio:1,addEventListener(){}};
 globalThis.requestAnimationFrame=()=>{};
 const viewer=await import('./viewer.mjs');
-const dir=''' + json.dumps(str(site / 'assets/viewer/data') + '/') + ''';
+const config=''' + json.dumps(scene) + ''';
+const root=''' + json.dumps(str(site / 'assets/viewer') + '/') + ''';
+const dir=root+config.data;
 const m=JSON.parse(fs.readFileSync(dir+'manifest.json','utf8'));
-const c=JSON.parse(fs.readFileSync(dir+'../camera-calibration.json','utf8'));
-const binary=name=>new Uint8Array(fs.readFileSync(dir+name));
-viewer.fixture(m,c,binary(m.background.file),m.frames.map(f=>binary(f.file)));
-console.log('Viewer regression checks passed:',viewer.check());
+const c=JSON.parse(fs.readFileSync(root+config.calibration,'utf8'));
+const binary=name=>{
+  const bytes=new Uint8Array(name.endsWith('.gz')?gunzipSync(fs.readFileSync(dir+name)):fs.readFileSync(dir+name));
+  const entry=[m.background,...m.frames].find(e=>e.file===name);
+  if(entry.layout!=='delta-columns') return bytes;
+  const rows=new Uint8Array(bytes.length);
+  for(let column=0;column<entry.row;column++) {
+    let value=0;
+    for(let point=0;point<entry.count;point++) {
+      value=(value+bytes[column*entry.count+point])&255;
+      rows[point*entry.row+column]=value;
+    }
+  }
+  return rows;
+};
+viewer.fixture(m,c,binary(m.background.file),m.frames.map(f=>binary(f.file)),config);
+console.log(config.id,'regression checks passed:',viewer.check());
 ''')
-    subprocess.run(['node', str(runner)], check=True)
+        subprocess.run(['node', str(runner)], check=True)

@@ -49,16 +49,17 @@ const barFill = document.getElementById('barFill');
    directly. jsDelivr serves the same files from its CDN with brotli, roughly
    halving the bytes, so the scene comes from there and falls back to the copy
    committed next to this page if the CDN is unreachable. */
-const DATA = 'data/';
+let DATA = 'data/';
 /* Pin the jsDelivr ref to an immutable commit instead of `@main`. jsDelivr
    caches branch refs for up to a week, so `@main` would keep serving the old
    manifest (and its stale alignment) after a deploy. A commit hash can never
    go stale; bump it whenever the packed payload changes. */
 const DATA_VER = 'de38c9f';
-const CDN_DATA = 'https://cdn.jsdelivr.net/gh/muses0229/mono4d@' + DATA_VER + '/assets/viewer/data/';
+let CDN_DATA = 'https://cdn.jsdelivr.net/gh/muses0229/mono4d@' + DATA_VER + '/assets/viewer/data/';
 let dataBase = DATA;
 let STRIDE = 20;                      // row size, taken from the manifest at load time
-const FRAME_MS = 1000 / 30;
+let FRAME_MS = 1000 / 30;
+let sceneConfig = { id: 'bed-shopping', aspect: 16 / 9, fps: 30, steps: 120, lateral: 0.05, zoom: 0.15 };
 
 let gl, prog, vao, instBuf;
 let manifest = null, bgData = null;
@@ -83,6 +84,7 @@ let sceneSpan = 1;
    size (fx / inputWidth). The render camera uses the same optical centre on a
    square image, so the pixel focal lengths follow from the canvas dimensions. */
 let focalNorm = 2.356902;
+let focalNormY = 2.356902;
 let fovY = 0.418087;
 let eye = [0, 0, -4];
 
@@ -157,6 +159,7 @@ uniform mat4 uFgCamera;
 uniform vec3 uFgMeanScale;
 uniform vec3 uInverseExportScale;
 uniform vec3 uInverseRenderScale;
+uniform vec3 uInverseBackgroundExportScale;
 
 out vec4 vColor;
 out vec2 vLocal;      // pixel offset from the splat centre
@@ -174,7 +177,8 @@ vec3 recoverAxis(vec3 axis, float scale) {
   }
   // dyn_ndc_to_world scales every exported axis, including z. The reference
   // unprojects covariance with z unchanged, so restore its depth-axis extent.
-  return axis / uInverseRenderScale.x * uInverseRenderScale;
+  float stretch = length(axis / scale * uInverseBackgroundExportScale);
+  return axis / max(stretch, 1e-9) * uInverseRenderScale;
 }
 
 void main() {
@@ -450,8 +454,8 @@ function nearestCachedFrame(fi) {
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   // Keep the reference's 16:9 image even in fullscreen or a differently sized iframe.
-  const cssW = Math.min(window.innerWidth, window.innerHeight * 16 / 9);
-  const cssH = cssW * 9 / 16;
+  const cssW = Math.min(window.innerWidth, window.innerHeight * sceneConfig.aspect);
+  const cssH = cssW / sceneConfig.aspect;
   canvas.style.width = cssW + 'px';
   canvas.style.height = cssH + 'px';
   canvas.style.position = 'absolute';
@@ -481,11 +485,12 @@ function updateEye() {
     cam.target[2] - d * cy * ct,
   ];
   // infer_dyn.py: four 30-step translation segments, each using linspace(0,1).
-  const phase = 2 * Math.PI * (referenceStep % 30) / 29;
-  const lateral = 0.05 * Math.sin(phase);
-  const offset = [Math.floor(referenceStep / 30) % 2 === 0 ? lateral : 0,
-                  Math.floor(referenceStep / 30) % 2 === 1 ? lateral : 0,
-                  0.15 * (1 - Math.cos(phase)) / 2];
+  const segmentLength = sceneConfig.steps / 4;
+  const phase = 2 * Math.PI * (referenceStep % segmentLength) / (segmentLength - 1);
+  const lateral = sceneConfig.lateral * Math.sin(phase);
+  const offset = [Math.floor(referenceStep / segmentLength) % 2 === 0 ? lateral : 0,
+                  Math.floor(referenceStep / segmentLength) % 2 === 1 ? lateral : 0,
+                  sceneConfig.zoom * (1 - Math.cos(phase)) / 2];
   eye = eye.map((v, i) => v + offset[i]);
   viewTarget = cam.target.map((v, i) => v + offset[i]);
 }
@@ -504,7 +509,7 @@ function render() {
      borders: an isotropic projection widened the horizontal view past the
      reconstructed region. */
   const fx = focalNorm * w;
-  const fy = focalNorm * h;
+  const fy = focalNormY * h;
   const proj = perspective(fx, fy, w, h, 0.01, 1000);
 
   gl.uniformMatrix4fv(gl.getUniformLocation(prog, 'uView'), false, view);
@@ -535,6 +540,9 @@ function render() {
   gl.uniform3fv(gl.getUniformLocation(prog, 'uFgMeanScale'), frameCamera.meanScale);
   gl.uniform3fv(gl.getUniformLocation(prog, 'uInverseExportScale'), frameCamera.inverseExportScale);
   gl.uniform3fv(gl.getUniformLocation(prog, 'uInverseRenderScale'), calibration.inverseRenderScale);
+  const bgScale = calibration.inverseBackgroundExportScale ||
+    [calibration.inverseRenderScale[0], calibration.inverseRenderScale[1], calibration.inverseRenderScale[0]];
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uInverseBackgroundExportScale'), bgScale);
 
   /* Both layers go out in one globally depth-sorted draw so foreground splats
      behind the laptop no longer bleed over it. */
@@ -609,7 +617,7 @@ function resortVisible() {
 const pending = [];
 
 async function fetchJSON(name) {
-  for (const base of [CDN_DATA, DATA]) {
+  for (const base of [...new Set([CDN_DATA, DATA])]) {
     try {
       const res = await fetch(base + name);
       if (res.ok) { dataBase = base; return await res.json(); }
@@ -628,10 +636,28 @@ async function fetchOnce(url, priority) {
   try {
     const res = await fetch(url, { signal: controller.signal, ...(priority ? { priority } : {}) });
     if (!res.ok) throw new Error(res.status + ' for ' + url);
-    const bytes = await res.arrayBuffer();
+    let bytes = await res.arrayBuffer();
+    if (url.endsWith('.gz')) {
+      if (typeof DecompressionStream === 'undefined') throw new Error('This browser does not support gzip scene decoding');
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+      bytes = await new Response(stream).arrayBuffer();
+    }
     const entry = nameToEntry.get(url.split('/').pop());
     if (entry && bytes.byteLength !== entry.count * entry.row) {
       throw new Error('Truncated splat payload: ' + url);
+    }
+    if (entry?.layout === 'delta-columns') {
+      // Lossless per-column byte deltas improve transport compression without
+      // reducing the number or precision of the splats consumed by the shader.
+      const delta = new Uint8Array(bytes), rows = new Uint8Array(bytes.byteLength);
+      for (let column = 0; column < entry.row; column++) {
+        let value = 0, src = column * entry.count;
+        for (let point = 0; point < entry.count; point++) {
+          value = (value + delta[src + point]) & 255;
+          rows[point * entry.row + column] = value;
+        }
+      }
+      bytes = rows.buffer;
     }
     return bytes;
   } finally {
@@ -641,7 +667,7 @@ async function fetchOnce(url, priority) {
 const nameToEntry = new Map();
 
 async function grab(name, priority) {
-  const bases = dataBase === CDN_DATA ? [CDN_DATA, DATA] : [DATA, CDN_DATA];
+  const bases = [...new Set(dataBase === CDN_DATA ? [CDN_DATA, DATA] : [DATA, CDN_DATA])];
   let lastErr = null;
   for (const base of bases) {
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -657,8 +683,25 @@ async function grab(name, priority) {
 }
 
 async function loadScene() {
+  const catalogResponse = await fetch('scene-catalog.json?v=multi-scene-v1');
+  if (!catalogResponse.ok) throw new Error('Could not load scene catalog');
+  const catalog = await catalogResponse.json();
+  const requested = new URL(window.location.href).searchParams.get('scene') || catalog.default;
+  sceneConfig = catalog.scenes.find(scene => scene.id === requested);
+  if (!sceneConfig) throw new Error('Unknown scene');
+  // Scene IDs select a trusted catalog entry; user input is never a file path.
+  if (!/^(data\/|scenes\/[a-z0-9-]+\/data\/)$/.test(sceneConfig.data) ||
+      !/^(camera-calibration\.json|scenes\/[a-z0-9-]+\/camera-calibration\.json)$/.test(sceneConfig.calibration)) {
+    throw new Error('Invalid scene asset path');
+  }
+  DATA = sceneConfig.data;
+  const ref = sceneConfig.cdnVersion || (sceneConfig.id === 'bed-shopping' ? DATA_VER : null);
+  CDN_DATA = ref ? 'https://cdn.jsdelivr.net/gh/muses0229/mono4d@' + ref + '/assets/viewer/' + DATA : DATA;
+  dataBase = DATA;
+  FRAME_MS = 1000 / sceneConfig.fps;
+  document.title = 'Mono4D — ' + sceneConfig.label;
   manifest = await fetchJSON('manifest.json');
-  const cameraResponse = await fetch('camera-calibration.json?v=reference-camera-v1');
+  const cameraResponse = await fetch(sceneConfig.calibration + '?v=multi-scene-v1');
   if (!cameraResponse.ok) throw new Error('Could not load export camera calibration');
   calibration = await cameraResponse.json();
   if (calibration.frames.length !== manifest.frames.length) throw new Error('Camera/frame count mismatch');
@@ -687,6 +730,7 @@ async function loadScene() {
   if (manifest.camera) {
     fovY = manifest.camera.fovY;
     focalNorm = manifest.camera.focalNorm ?? focalNorm;
+    focalNormY = manifest.camera.focalNormY ?? focalNorm;
     CAM_LIMIT.zoomMin = manifest.camera.zoomMin ?? CAM_LIMIT.zoomMin;
     CAM_LIMIT.zoomMax = manifest.camera.zoomMax ?? CAM_LIMIT.zoomMax;
     cam.target = manifest.camera.pivot.slice();
@@ -722,7 +766,7 @@ async function loadScene() {
   statusEl.classList.add('hide');
   requestAnimationFrame(loop);
   try {
-    if (window.parent !== window) window.parent.postMessage({ type: 'mono4d-viewer-ready' }, '*');
+    if (window.parent !== window) window.parent.postMessage({ type: 'mono4d-viewer-ready', scene: sceneConfig.id, aspect: sceneConfig.aspect }, window.location.origin);
   } catch (_) {}
 
   for (let i = 1; i < frameCount; i++) pending.push(i);
@@ -762,7 +806,7 @@ function loop(now) {
   // Buffer the complete sequence before animation: substituting nearby poses
   // during loading produces repeated/skipped poses and looks like lost frames.
   if (playing && fgCache.size === frameCount && now - lastAdvance >= FRAME_MS) {
-    referenceStep = (referenceStep + 1) % 120;
+    referenceStep = (referenceStep + 1) % sceneConfig.steps;
     const next = referenceStep % frameCount;
     lastAdvance += FRAME_MS;
     if (now - lastAdvance > FRAME_MS) lastAdvance = now;
@@ -786,6 +830,7 @@ loadScene().catch((err) => {
 window.__splatReady = () => !!manifest && !!bgSorted.data && !!fgCache.get(0)?.data?.byteLength;
 window.__splatInfo = () => ({
   frames: frameCount,
+  scene: sceneConfig.id,
   referenceStep,
   frameIndex,
   bg: manifest ? manifest.background.count : 0,
@@ -803,9 +848,13 @@ window.__splatSeek = (i) => {
 };
 window.__splatPause = () => { playing = false; };
 window.__splatReferenceSeek = (step) => {
-  referenceStep = ((step % 120) + 120) % 120;
+  referenceStep = ((step % sceneConfig.steps) + sceneConfig.steps) % sceneConfig.steps;
   frameIndex = referenceStep % frameCount;
 };
+window.addEventListener('message', (event) => {
+  if (event.source !== window.parent || event.origin !== window.location.origin) return;
+  if (event.data?.type === 'mono4d-viewer-playback') playing = !!event.data.playing;
+});
 </script>
 </body>
 </html>
