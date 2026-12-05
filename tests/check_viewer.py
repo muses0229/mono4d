@@ -17,7 +17,8 @@ source = re.search(r'<script type="module">(.*?)</script>', html, re.S).group(1)
 # Disable automatic network/GL startup; all tested functions remain unchanged.
 source = source.replace('initGL();\nloadScene().catch', 'Promise.resolve().catch')
 source += '''
-export function fixture(m,c,bg,frames,config) {
+export function fixture(m,c,bg,frames,config,stability) {
+  foregroundStabilization=stability;
   sceneConfig=config; FRAME_MS=1000/config.fps;
   configureCameraEnvelope();
   manifest=m; calibration=c; bounds.min=m.min; bounds.span=m.span;
@@ -117,6 +118,7 @@ const root=''' + json.dumps(str(site / 'assets/viewer') + '/') + ''';
 const dir=root+config.data;
 const m=JSON.parse(fs.readFileSync(dir+'manifest.json','utf8'));
 const c=JSON.parse(fs.readFileSync(root+config.calibration,'utf8'));
+const stability=config.stabilization?JSON.parse(fs.readFileSync(root+config.stabilization,'utf8')):null;
 const quality=config.quality?JSON.parse(fs.readFileSync(root+config.quality,'utf8')):null;
 const withQuality=(rows,entry)=>{
   const i=m.frames.indexOf(entry);
@@ -147,7 +149,7 @@ const binary=name=>{
   }
   return withQuality(rows,entry);
 };
-viewer.fixture(m,c,binary(m.background.file),m.frames.map(f=>binary(f.file)),config);
+viewer.fixture(m,c,binary(m.background.file),m.frames.map(f=>binary(f.file)),config,stability);
 console.log(config.id,'regression checks passed:',viewer.check());
 ''')
         subprocess.run(['node', str(runner)], check=True)

@@ -63,6 +63,7 @@ let gl, prog, vao, instBuf;
 let manifest = null, bgData = null;
 let calibration = null;
 let foregroundQuality = null, qualityBase = '';
+let foregroundStabilization = null;
 let bgSorted = { data: null, z: null };   // background in far-to-near order
 const fgCache = new Map();
 let frameIndex = 0, frameCount = 1, playing = true;
@@ -156,6 +157,9 @@ uniform vec3 uFgMeanScale;
 uniform vec3 uInverseExportScale;
 uniform vec3 uInverseRenderScale;
 uniform vec3 uInverseBackgroundExportScale;
+uniform mat3 uFgStabilization;
+uniform vec2 uFgDepthScale;
+uniform vec2 uFgDepthTransition;
 
 out vec4 vColor;
 out vec2 vLocal;      // pixel offset from the splat centre
@@ -165,11 +169,12 @@ vec3 qrot(vec4 q, vec3 v) {
   return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
 }
 
-vec3 recoverAxis(vec3 axis, float scale) {
+vec3 recoverAxis(vec3 axis, float scale, float depthFactor) {
   if (aFg > 0.5) {
     vec3 cameraAxis = mat3(uFgCamera) * axis;
     float stretch = length(cameraAxis / scale * uInverseExportScale);
-    return cameraAxis / max(stretch, 1e-9) * uInverseRenderScale;
+    vec3 recovered = cameraAxis / max(stretch, 1e-9) * uInverseRenderScale;
+    return uFgStabilization * recovered * depthFactor;
   }
   // dyn_ndc_to_world scales every exported axis, including z. The reference
   // unprojects covariance with z unchanged, so restore its depth-axis extent.
@@ -180,7 +185,13 @@ vec3 recoverAxis(vec3 axis, float scale) {
 void main() {
   /* Restore exported foreground coordinates to the reference render camera. */
   vec3 pos = uBoundsMin + aPos * uBoundsSpan + uPosOffset * aFg;
-  if (aFg > 0.5) pos = (uFgCamera * vec4(pos, 1.0)).xyz * uFgMeanScale;
+  float depthFactor = 1.0;
+  if (aFg > 0.5) {
+    pos = (uFgCamera * vec4(pos, 1.0)).xyz * uFgMeanScale;
+    depthFactor = mix(uFgDepthScale.x, uFgDepthScale.y,
+      smoothstep(uFgDepthTransition.x, uFgDepthTransition.y, pos.z));
+    pos = uFgStabilization * pos * depthFactor;
+  }
   vec4 viewPos = uView * vec4(pos, 1.0);
   if (viewPos.z > -0.05) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -197,9 +208,9 @@ void main() {
   vec4 packedQ = (aRot * 255.0 - 128.0) / 127.0;
   vec4 q = normalize(packedQ.yzwx);
   mat3 rotView = mat3(uView);
-  vec3 a0 = rotView * recoverAxis(qrot(q, vec3(sc.x, 0.0, 0.0)), sc.x);
-  vec3 a1 = rotView * recoverAxis(qrot(q, vec3(0.0, sc.y, 0.0)), sc.y);
-  vec3 a2 = rotView * recoverAxis(qrot(q, vec3(0.0, 0.0, sc.z)), sc.z);
+  vec3 a0 = rotView * recoverAxis(qrot(q, vec3(sc.x, 0.0, 0.0)), sc.x, depthFactor);
+  vec3 a1 = rotView * recoverAxis(qrot(q, vec3(0.0, sc.y, 0.0)), sc.y, depthFactor);
+  vec3 a2 = rotView * recoverAxis(qrot(q, vec3(0.0, 0.0, sc.z)), sc.z, depthFactor);
 
   vec3 vp = viewPos.xyz;
   /* Rows of the Jacobian of the perspective map at this point. */
@@ -367,6 +378,18 @@ function depthSort(input, stride, frame = null) {
       const ty = m[1]*x + m[5]*y + m[9]*z + m[13];
       const tz = m[2]*x + m[6]*y + m[10]*z + m[14];
       x = tx*s[0]; y = ty*s[1]; z = tz;
+      if (foregroundStabilization) {
+        const stability = foregroundStabilization.frames[frame];
+        const matrix = stability.matrix;
+        const transition = foregroundStabilization.depthTransition;
+        let t = Math.max(0, Math.min(1, (z-transition[0])/(transition[1]-transition[0])));
+        t = t*t*(3-2*t);
+        const factor = stability.depthScale[0]*(1-t) + stability.depthScale[1]*t;
+        const sx = matrix[0]*x + matrix[3]*y + matrix[6]*z;
+        const sy = matrix[1]*x + matrix[4]*y + matrix[7]*z;
+        const sz = matrix[2]*x + matrix[5]*y + matrix[8]*z;
+        x = sx*factor; y = sy*factor; z = sz*factor;
+      }
     }
     // Omitting the common eye translation keeps cached depths comparable
     // while the reference's translation-only camera path plays.
@@ -568,6 +591,11 @@ function render() {
   const bgScale = calibration.inverseBackgroundExportScale ||
     [calibration.inverseRenderScale[0], calibration.inverseRenderScale[1], calibration.inverseRenderScale[0]];
   gl.uniform3fv(gl.getUniformLocation(prog, 'uInverseBackgroundExportScale'), bgScale);
+  const stability = foregroundStabilization?.frames[alignIdx];
+  gl.uniformMatrix3fv(gl.getUniformLocation(prog, 'uFgStabilization'), false,
+    stability?.matrix || [1,0,0,0,1,0,0,0,1]);
+  gl.uniform2fv(gl.getUniformLocation(prog, 'uFgDepthScale'), stability?.depthScale || [1,1]);
+  gl.uniform2fv(gl.getUniformLocation(prog, 'uFgDepthTransition'), foregroundStabilization?.depthTransition || [1.8,2.2]);
 
   /* Both layers go out in one globally depth-sorted draw so foreground splats
      behind the laptop no longer bleed over it. */
@@ -714,7 +742,7 @@ async function loadForegroundFrame(index, priority) {
 }
 
 async function loadScene() {
-  const catalogResponse = await fetch('scene-catalog.json?v=manual-view-v1');
+  const catalogResponse = await fetch('scene-catalog.json?v=women-world-v1');
   if (!catalogResponse.ok) throw new Error('Could not load scene catalog');
   const catalog = await catalogResponse.json();
   const requested = new URL(window.location.href).searchParams.get('scene') || catalog.default;
@@ -738,6 +766,16 @@ async function loadScene() {
   calibration = await cameraResponse.json();
   if (calibration.frames.length !== manifest.frames.length) throw new Error('Camera/frame count mismatch');
   if (manifest.row !== 20) throw new Error('This viewer requires 20-byte packed splats');
+  if (sceneConfig.stabilization) {
+    if (!/^scenes\/[a-z0-9-]+\/stabilization\.json$/.test(sceneConfig.stabilization)) throw new Error('Invalid stabilization asset path');
+    const response = await fetch(sceneConfig.stabilization + '?v=women-world-v1');
+    if (!response.ok) throw new Error('Could not load foreground coordinate stabilization');
+    foregroundStabilization = await response.json();
+    if (foregroundStabilization.frames.length !== manifest.frames.length ||
+        foregroundStabilization.frames.some(f => f.matrix.length !== 9 || f.depthScale.length !== 2)) {
+      throw new Error('Stabilization/frame count mismatch');
+    }
+  }
   if (sceneConfig.quality) {
     if (!/^scenes\/[a-z0-9-]+\/quality\/config\.json$/.test(sceneConfig.quality)) throw new Error('Invalid quality asset path');
     const response = await fetch(sceneConfig.quality + '?v=manual-view-v1');

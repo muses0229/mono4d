@@ -158,6 +158,19 @@ rows are removed. Regenerate these sidecars with:
 python3 site/assets/viewer/build_foreground_quality.py
 ```
 
+Women-talk additionally maps its foreground into the fixed frame-0 background
+coordinates using background-only optical tracks. Two separate seated anchors
+stabilize the near and far subjects' depth independently. Scaling along image
+rays preserves their 2D poses and gestures while removing inconsistent 3D depth
+that otherwise changes parallax against the sofa and piano. The small
+`scenes/women-talk/stabilization.json` is applied to both means and covariance,
+and the depth sorter uses the identical transform.
+
+```bash
+/opt/conda/envs/sharp/bin/python site/assets/viewer/build_women_stabilization.py
+python3 site/tests/check_women_stabilization.py
+```
+
 Generate the new datasets from the original case directories, from the workspace root:
 
 ```bash

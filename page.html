@@ -6,6 +6,7 @@
 <title>Mono4D — Lifting Single-Image 3D Gaussian Reconstruction to Coherent 4D Scenes</title>
 <meta name="description" content="Mono4D lifts feedforward single-image 3D Gaussian splatting models to monocular videos, producing temporally coherent 4D scenes with real-time novel view rendering — no additional training, no per-scene optimization.">
 <meta name="theme-color" content="#4a5bf5">
+<link rel="canonical" href="https://muses0229.github.io/mono4d/page.html">
 
 <meta property="og:type" content="article">
 <meta property="og:title" content="Mono4D: Lifting Single-Image 3D Gaussian Reconstruction to Coherent 4D Scenes from Monocular Videos">
@@ -17,6 +18,14 @@
 <link rel="stylesheet" href="assets/css/style.css?v=manual-view-v1">
 <script>
   document.documentElement.className += ' js';
+  /* Historical version-query links are the same page; show its original URL. */
+  (function () {
+    var url = new URL(window.location.href);
+    if (url.searchParams.has('v')) {
+      url.searchParams.delete('v');
+      history.replaceState(null, '', url.pathname + url.search + url.hash);
+    }
+  })();
   /* Redirect to the gate unless this session already unlocked it. */
   (function () {
     var ok = false;
@@ -286,7 +295,7 @@
         </div>
         <div class="dg-3d">
           <iframe id="splatFrame" title="Mono4D interactive 4D scene viewer"
-                  src="about:blank" data-src="assets/viewer/viewer.html?v=manual-view-v1"
+                  src="about:blank" data-src="assets/viewer/viewer.html?v=women-world-v1"
                   loading="lazy" allow="fullscreen"></iframe>
           <div class="dg-3d-veil" id="splatVeil">
             <span>Loading interactive scene…</span>
