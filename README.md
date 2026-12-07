@@ -124,7 +124,7 @@ git push -u origin main
 
 ## Interactive scenes
 
-The **Interactive 3D** tab has six thumbnail-only selectable scenes. Playback animates the
+The **Interactive 3D** tab has five thumbnail-only selectable scenes. Playback animates the
 foreground only; the camera remains fixed until the user drags or scrolls.
 User camera displacement is bounded by the actual lateral, forward and maximum
 combined displacement of each scene's reference camera path. Direct viewer links accept
@@ -137,12 +137,11 @@ an allowlisted `scene` ID, for example `assets/viewer/viewer.html?scene=phone-ta
 | `phone-talk` | 49 | 1280×720 | 15 fps |
 | `room-argue` | 49 | 1280×720 | 15 fps |
 | `women-talk` | 49 | 1280×720 | 15 fps |
-| `movie-v3` | 81 | 560×336 | 15 fps |
 
 `assets/viewer/scene-catalog.json` selects each scene's aspect ratio, camera
-limits, playback rate, asset directory and optional immutable CDN commit. All six
-scenes use per-column byte deltas followed by gzip. The new clip and movie scenes use
-approximately 587 MB of transport data; all source PLY frames and gaussians are
+limits, playback rate, asset directory and optional immutable CDN commit. All five
+scenes use per-column byte deltas followed by gzip. The default clip uses
+approximately 260 MB of transport data; all source PLY frames and gaussians are
 retained. Only the selected scene is loaded, and switching replaces the iframe
 to release the previous scene's buffers and outstanding requests. Animation
 starts after the full sequence has buffered and loops through the complete
@@ -176,18 +175,17 @@ Generate the new datasets from the original case directories, from the workspace
 
 ```bash
 python3 site/assets/viewer/build_scenes.py portrait-1b5553bf phone-talk room-argue women-talk
-python3 site/assets/viewer/build_scenes.py clip-b4b4a31ed1 movie-v3
-python3 site/tests/check_viewer.py clip-b4b4a31ed1 portrait-1b5553bf phone-talk room-argue women-talk movie-v3
+python3 site/assets/viewer/build_scenes.py clip-b4b4a31ed1
+python3 site/tests/check_viewer.py clip-b4b4a31ed1 portrait-1b5553bf phone-talk room-argue women-talk
 python3 site/tests/check_scene_assets.py
 ```
 
 Generation requires NumPy and FFmpeg (on PATH, or passed with `--ffmpeg /path/to/ffmpeg`);
 regression checks require Node.js. The
 builder reads the original PLYs, camera files and reference clips without editing
-them. The clip comes from `Mono4D/outputs_test_data_1207_v1_noloma/` and the
-movie from `Mono4D/outputs_test_data_1207_v3_noloma_nocompress/`,
-with export camera calibration recovered from their matching VGGT files. Their
-lateral/forward limits are 0.025/0.2 and 0.05/0.2 respectively, sampled from the
+them. The clip comes from `Mono4D/outputs_test_data_1207_v1_noloma/`,
+with export camera calibration recovered from its matching VGGT files. Its
+lateral/forward limits are 0.025/0.2, sampled from the
 same 120-step translation trajectory as the reference clips. The viewer keeps
 the reference aspect ratio, including the first clip's 520×918→528×928 codec resize.
 These positions use signed-log 16-bit coordinates so a distant background does not

@@ -191,8 +191,7 @@
     var splatScene = 'clip-b4b4a31ed1';
     var splatChoices = Array.prototype.slice.call(root.querySelectorAll('[data-splat-scene]'));
     var sceneAspects = { 'clip-b4b4a31ed1': 528 / 928, 'portrait-1b5553bf': 528 / 928,
-      'phone-talk': 16 / 9, 'room-argue': 16 / 9, 'women-talk': 16 / 9,
-      'movie-v3': 560 / 336 };
+      'phone-talk': 16 / 9, 'room-argue': 16 / 9, 'women-talk': 16 / 9 };
 
     function bootSplat() {
       if (splatBooted || !splatFrame) return;
