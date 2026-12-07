@@ -188,10 +188,11 @@
     var splatFrame = document.getElementById('splatFrame');
     var splatVeil = document.getElementById('splatVeil');
     var splatBooted = false;
-    var splatScene = 'bed-shopping';
+    var splatScene = 'xhs-kso4hrfo46el7tjit2j';
     var splatChoices = Array.prototype.slice.call(root.querySelectorAll('[data-splat-scene]'));
-    var sceneAspects = { 'bed-shopping': 16 / 9, 'portrait-1b5553bf': 528 / 928,
-      'phone-talk': 16 / 9, 'room-argue': 16 / 9, 'women-talk': 16 / 9 };
+    var sceneAspects = { 'xhs-kso4hrfo46el7tjit2j': 1088 / 1920, 'portrait-1b5553bf': 528 / 928,
+      'phone-talk': 16 / 9, 'room-argue': 16 / 9, 'women-talk': 16 / 9,
+      'xhs-nywh5fnqjpxqexs6yty': 1440 / 1920 };
 
     function bootSplat() {
       if (splatBooted || !splatFrame) return;

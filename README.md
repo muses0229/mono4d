@@ -124,7 +124,7 @@ git push -u origin main
 
 ## Interactive scenes
 
-The **Interactive 3D** tab has five selectable scenes. Playback animates the
+The **Interactive 3D** tab has six thumbnail-only selectable scenes. Playback animates the
 foreground only; the camera remains fixed until the user drags or scrolls.
 User camera displacement is bounded by the actual lateral, forward and maximum
 combined displacement of each scene's reference camera path. Direct viewer links accept
@@ -132,16 +132,17 @@ an allowlisted `scene` ID, for example `assets/viewer/viewer.html?scene=phone-ta
 
 | Scene ID | Foreground frames | Reference size | Playback |
 | --- | ---: | --- | --- |
-| `bed-shopping` | 49 | 1280×720 | 30 fps |
+| `xhs-kso4hrfo46el7tjit2j` (default) | 32 | 1088×1920 | 30 fps |
 | `portrait-1b5553bf` | 121 | 528×928 | 30 fps |
 | `phone-talk` | 49 | 1280×720 | 15 fps |
 | `room-argue` | 49 | 1280×720 | 15 fps |
 | `women-talk` | 49 | 1280×720 | 15 fps |
+| `xhs-nywh5fnqjpxqexs6yty` | 69 | 1440×1920 | 30 fps |
 
 `assets/viewer/scene-catalog.json` selects each scene's aspect ratio, camera
-limits, playback rate, asset directory and immutable CDN commit. The four
-additional scenes use lossless per-column byte deltas followed by gzip. Their
-combined transport size is approximately 726 MB; all frames and gaussians are
+limits, playback rate, asset directory and optional immutable CDN commit. All six
+scenes use per-column byte deltas followed by gzip. The two XHS scenes use
+approximately 220 MB of transport data; all source PLY frames and gaussians are
 retained. Only the selected scene is loaded, and switching replaces the iframe
 to release the previous scene's buffers and outstanding requests. Animation
 starts after the full sequence has buffered and loops through the complete
@@ -175,10 +176,23 @@ Generate the new datasets from the original case directories, from the workspace
 
 ```bash
 python3 site/assets/viewer/build_scenes.py portrait-1b5553bf phone-talk room-argue women-talk
-python3 site/tests/check_viewer.py bed-shopping portrait-1b5553bf phone-talk room-argue women-talk
+python3 site/assets/viewer/build_scenes.py xhs-kso4hrfo46el7tjit2j xhs-nywh5fnqjpxqexs6yty
+python3 site/tests/check_viewer.py xhs-kso4hrfo46el7tjit2j portrait-1b5553bf phone-talk room-argue women-talk xhs-nywh5fnqjpxqexs6yty
+python3 site/tests/check_xhs_assets.py
 ```
 
-Generation requires NumPy and FFmpeg; regression checks require Node.js. The
+Generation requires NumPy and FFmpeg (on PATH, or passed with `--ffmpeg /path/to/ffmpeg`);
+regression checks require Node.js. The
 builder reads the original PLYs, camera files and reference clips without editing
-them. After committing new payloads, set their `cdnVersion` entries to that
+them. The XHS cases come from `Mono4D/outputs_demo_xhs_1207-v2_2videos/`,
+with export camera calibration recovered from their matching VGGT files. Their
+lateral/forward limits are 0.05/0.2 and 0.03/0.2 respectively, sampled from the
+same 120-step translation trajectory as the reference clips. The viewer keeps
+the reference aspect ratio, including the first clip's 1080→1088 codec resize.
+XHS positions use signed-log 16-bit coordinates so the distant sky does not
+reduce nearby surface precision. The shader and depth sorter decode the same
+coordinates; depth buckets also use a log range to resolve nearby occlusions.
+The asset check compares every frame's point count and sub-pixel reprojection
+against its source PLY and verifies the copied reference video's SHA-256.
+New payloads load from the page's own asset directory. After committing them, set their `cdnVersion` entries to that
 immutable data commit before publishing the page update.

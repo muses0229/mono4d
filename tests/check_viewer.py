@@ -1,4 +1,4 @@
-"""Exercise the actual viewer code against all 49 packed foreground files.
+"""Exercise the actual viewer code against complete packed scene sequences.
 
 Run: python3 site/tests/check_viewer.py (requires Node.js).
 No browser or GPU is needed for the sorting/upload/playback regression checks.
@@ -102,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix='mono4d-viewer-') as temporary:
     subprocess.run(['node', '--check', str(module)], check=True)
     runner = directory / 'check.mjs'
     catalog=json.loads((site/'assets/viewer/scene-catalog.json').read_text())
-    selected=[s for s in catalog['scenes'] if s['id'] in (sys.argv[1:] or ['bed-shopping'])]
+    selected=[s for s in catalog['scenes'] if s['id'] in (sys.argv[1:] or [catalog['default']])]
     if not selected: raise ValueError('Unknown scene')
     for scene in selected:
         runner.write_text('''

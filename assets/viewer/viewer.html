@@ -43,21 +43,14 @@ const canvas = document.getElementById('gl');
 const statusEl = document.getElementById('status');
 const barFill = document.getElementById('barFill');
 
-/* The splat payload is ~171 MB, which is slow to pull from GitHub Pages
-   directly. jsDelivr serves the same files from its CDN with brotli, roughly
-   halving the bytes, so the scene comes from there and falls back to the copy
-   committed next to this page if the CDN is unreachable. */
-let DATA = 'data/';
-/* Pin the jsDelivr ref to an immutable commit instead of `@main`. jsDelivr
-   caches branch refs for up to a week, so `@main` would keep serving the old
-   manifest (and its stale alignment) after a deploy. A commit hash can never
-   go stale; bump it whenever the packed payload changes. */
-const DATA_VER = 'de38c9f';
-let CDN_DATA = 'https://cdn.jsdelivr.net/gh/muses0229/mono4d@' + DATA_VER + '/assets/viewer/data/';
+/* Catalog entries may pin payloads to immutable CDN commits. New scenes load
+   beside this page until their published payload commit is available. */
+let DATA = '';
+let CDN_DATA = '';
 let dataBase = DATA;
 let STRIDE = 20;                      // row size, taken from the manifest at load time
 let FRAME_MS = 1000 / 30;
-let sceneConfig = { id: 'bed-shopping', aspect: 16 / 9, fps: 30, steps: 120, lateral: 0.05, zoom: 0.15 };
+let sceneConfig = { id: 'xhs-kso4hrfo46el7tjit2j', aspect: 17 / 30, fps: 30, steps: 120, lateral: 0.05, zoom: 0.2 };
 
 let gl, prog, vao, instBuf;
 let manifest = null, bgData = null;
@@ -148,6 +141,7 @@ uniform vec2 uViewport;
 uniform vec2 uFocal;
 uniform vec3 uBoundsMin;
 uniform vec3 uBoundsSpan;
+uniform bool uSignedLogPosition;
 uniform vec2 uScaleRange;
 uniform float uSizeMul;
 uniform float uMaxPx;
@@ -184,7 +178,9 @@ vec3 recoverAxis(vec3 axis, float scale, float depthFactor) {
 
 void main() {
   /* Restore exported foreground coordinates to the reference render camera. */
-  vec3 pos = uBoundsMin + aPos * uBoundsSpan + uPosOffset * aFg;
+  vec3 pos = uBoundsMin + aPos * uBoundsSpan;
+  if (uSignedLogPosition) pos = sign(pos) * (exp(abs(pos)) - vec3(1.0));
+  pos += uPosOffset * aFg;
   float depthFactor = 1.0;
   if (aFg > 0.5) {
     pos = (uFgCamera * vec4(pos, 1.0)).xyz * uFgMeanScale;
@@ -361,7 +357,9 @@ function depthSort(input, stride, frame = null) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const zs = new Float32Array(n);
   let lo = Infinity, hi = -Infinity;
-  const spanZ = bounds.span[2];
+  const positionMin = manifest?.positionMin || bounds.min;
+  const positionSpan = manifest?.positionSpan || bounds.span;
+  const signedLog = manifest?.positionEncoding === 'signed-log';
   const dz = viewTarget[2] - eye[2];
   const dx = viewTarget[0] - eye[0];
   const dy = viewTarget[1] - eye[1];
@@ -369,9 +367,14 @@ function depthSort(input, stride, frame = null) {
   const fz = dz / len, fx = dx / len, fy = dy / len;
   for (let i = 0; i < n; i++) {
     const o = i * stride;
-    let x = bounds.min[0] + view.getUint16(o, true) / 65535 * bounds.span[0];
-    let y = bounds.min[1] + view.getUint16(o + 2, true) / 65535 * bounds.span[1];
-    let z = bounds.min[2] + view.getUint16(o + 4, true) / 65535 * spanZ;
+    let x = positionMin[0] + view.getUint16(o, true) / 65535 * positionSpan[0];
+    let y = positionMin[1] + view.getUint16(o + 2, true) / 65535 * positionSpan[1];
+    let z = positionMin[2] + view.getUint16(o + 4, true) / 65535 * positionSpan[2];
+    if (signedLog) {
+      x = Math.sign(x) * Math.expm1(Math.abs(x));
+      y = Math.sign(y) * Math.expm1(Math.abs(y));
+      z = Math.sign(z) * Math.expm1(Math.abs(z));
+    }
     if (frame !== null && calibration) {
       const { worldToCamera: m, meanScale: s } = calibration.frames[frame];
       const tx = m[0]*x + m[4]*y + m[8]*z + m[12];
@@ -399,12 +402,16 @@ function depthSort(input, stride, frame = null) {
     if (d > hi) hi = d;
   }
   if (!(hi > lo)) return { data: bytes, z: zs, generation: sortGeneration };
-  const BUCKETS = 4096;
-  const scale = (BUCKETS - 1) / (hi - lo);
+  // Resolve nearby depths even when a distant sky expands the scene range.
+  const depthCoordinate = signedLog ? d => Math.sign(d) * Math.log1p(Math.abs(d)) : d => d;
+  const BUCKETS = signedLog ? 65536 : 4096;
+  const depthLo = depthCoordinate(lo), depthHi = depthCoordinate(hi);
+  const scale = (BUCKETS - 1) / (depthHi - depthLo);
   const counts = new Uint32Array(BUCKETS + 1);
   const bucket = new Uint16Array(n);
   for (let i = 0; i < n; i++) {
-    const b = (BUCKETS - 1) - ((zs[i] - lo) * scale | 0);  // far first
+    const b = (BUCKETS - 1) - Math.max(0, Math.min(BUCKETS - 1,
+      (depthCoordinate(zs[i]) - depthLo) * scale | 0));  // far first
     bucket[i] = b;
     counts[b + 1]++;
   }
@@ -565,8 +572,9 @@ function render() {
   gl.uniformMatrix4fv(gl.getUniformLocation(prog, 'uProj'), false, proj);
   gl.uniform2f(gl.getUniformLocation(prog, 'uViewport'), w, h);
   gl.uniform2f(gl.getUniformLocation(prog, 'uFocal'), fx, fy);
-  gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsMin'), bounds.min);
-  gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsSpan'), bounds.span);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsMin'), manifest.positionMin || bounds.min);
+  gl.uniform3fv(gl.getUniformLocation(prog, 'uBoundsSpan'), manifest.positionSpan || bounds.span);
+  gl.uniform1i(gl.getUniformLocation(prog, 'uSignedLogPosition'), manifest.positionEncoding === 'signed-log' ? 1 : 0);
   gl.uniform2fv(gl.getUniformLocation(prog, 'uScaleRange'), scaleRange);
   /* With the real EWA covariance the stored sizes are already correct, so no
      inflation is needed. The cap only guards the handful of splats very close
@@ -742,7 +750,7 @@ async function loadForegroundFrame(index, priority) {
 }
 
 async function loadScene() {
-  const catalogResponse = await fetch('scene-catalog.json?v=women-world-v1');
+  const catalogResponse = await fetch('scene-catalog.json?v=xhs-manual-v2');
   if (!catalogResponse.ok) throw new Error('Could not load scene catalog');
   const catalog = await catalogResponse.json();
   const requested = new URL(window.location.href).searchParams.get('scene') || catalog.default;
@@ -754,12 +762,12 @@ async function loadScene() {
     throw new Error('Invalid scene asset path');
   }
   DATA = sceneConfig.data;
-  const ref = sceneConfig.cdnVersion || (sceneConfig.id === 'bed-shopping' ? DATA_VER : null);
+  const ref = sceneConfig.cdnVersion;
   CDN_DATA = ref ? 'https://cdn.jsdelivr.net/gh/muses0229/mono4d@' + ref + '/assets/viewer/' + DATA : DATA;
   dataBase = DATA;
   FRAME_MS = 1000 / sceneConfig.fps;
   configureCameraEnvelope();
-  document.title = 'Mono4D — ' + sceneConfig.label;
+  document.title = 'Mono4D — Interactive 4D Viewer';
   manifest = await fetchJSON('manifest.json');
   const cameraResponse = await fetch(sceneConfig.calibration + '?v=multi-scene-v1');
   if (!cameraResponse.ok) throw new Error('Could not load export camera calibration');

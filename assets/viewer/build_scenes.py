@@ -1,4 +1,4 @@
-"""Pack the four reference cases without dropping frames or gaussians.
+"""Pack reference cases without dropping frames or gaussians.
 
 Run: python3 site/assets/viewer/build_scenes.py [scene-id ...]
 Writes gzip-transported 20-byte rows under site/assets/viewer/scenes/.
@@ -30,12 +30,20 @@ for key in ['phone-talk', 'room-argue', 'women-talk']:
     sources[key] = (
         older / f'outputs_vista4d_0901_v1_SAVE_keyframe_0.5/{key}{suffix}',
         older / f'dataset_vepfs/Vista4D-Eval-Data/all_video_vggt_omega/vggt_omega_{key}')
+for stem, lateral in [('kSo4Hrfo46El7TjiT2J', '0.05'), ('nywh5FnQJPXQExS6Yty', '0.03')]:
+    sources['xhs-' + stem.lower()] = (
+        root / f'Mono4D/outputs_demo_xhs_1207-v2_2videos/{stem}-lateral-{lateral}-zoom-0.2',
+        root / f'Mono4D/dataset_vepfs/demo_xhs_processed_0915/vggt-omega/vggt_omega_{stem}')
 parser = argparse.ArgumentParser()
 parser.add_argument('scenes', nargs='*', choices=list(sources))
+parser.add_argument('--ffmpeg', default=shutil.which('ffmpeg'),
+                    help='FFmpeg executable (defaults to ffmpeg on PATH)')
 args = parser.parse_args()
+if not args.ffmpeg:
+    parser.error('FFmpeg is required; pass --ffmpeg /path/to/ffmpeg')
+ffmpeg = Path(args.ffmpeg).resolve(strict=True)
 catalog = json.loads((viewer / 'scene-catalog.json').read_text())
 configs = {s['id']: s for s in catalog['scenes']}
-ffmpeg = Path('/opt/conda/envs/sharp/lib/python3.10/site-packages/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v7.0.2')
 
 for key in args.scenes or sources:
     source, cameras = sources[key]
@@ -61,11 +69,19 @@ for key in args.scenes or sources:
         hi = np.maximum(hi, xyz.max(axis=0))
     lo = lo.astype(np.float32)
     span = np.maximum(hi - lo, 1e-5).astype(np.float32)
+    # Sky can be thousands of depth units away. Linear 16-bit bounds then
+    # collapse nearby surfaces onto a coarse grid. Signed-log coordinates keep
+    # near-scene precision while retaining every distant gaussian in 20 bytes.
+    signed_log = key.startswith('xhs-')
+    encode_position = lambda xyz: np.sign(xyz) * np.log1p(np.abs(xyz))
+    packed_lo = encode_position(lo) if signed_log else lo
+    packed_span = np.maximum(encode_position(hi) - packed_lo, 1e-5) if signed_log else span
     entries = []
     pivot_depth = None
     for index, file in enumerate(all_files):
         xyz, rgb, alpha, logscale, rotation, _ = gather(read_vertices(str(file)))
-        rows = pack(xyz, rgb, alpha, logscale, rotation, lo, span)
+        rows = pack(encode_position(xyz) if signed_log else xyz,
+                    rgb, alpha, logscale, rotation, packed_lo, packed_span)
         name = 'bg.bin.gz' if index == 0 else f'fg_{index-1:03d}.bin.gz'
         columns = rows.T.copy()
         delta = columns.copy()
@@ -92,6 +108,9 @@ for key in args.scenes or sources:
                    'pivot':[0,0,pivot_depth], 'baseDist':pivot_depth,
                    'yawLimit':0.045,'pitchLimit':0.035,'zoomMin':0.95,'zoomMax':1.05},
     }
+    if signed_log:
+        manifest.update(positionEncoding='signed-log',
+                        positionMin=packed_lo.tolist(), positionSpan=packed_span.tolist())
     (data / 'manifest.json').write_text(json.dumps(manifest, separators=(',', ':')))
     (output / 'camera-calibration.json').write_text(json.dumps(build_calibration(cameras, info), separators=(',', ':')))
     reference = source / 'renderings_uncompressed/all_frames.mp4'

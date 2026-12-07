@@ -1,10 +1,11 @@
 {
-  "default": "bed-shopping",
+  "default": "xhs-kso4hrfo46el7tjit2j",
   "scenes": [
-    {"id":"bed-shopping","label":"Bed shopping","data":"data/","calibration":"camera-calibration.json","aspect":1.7777777777777777,"fps":30,"steps":120,"lateral":0.05,"zoom":0.15,"poster":"../videos/compare-bed-shopping-demo.jpg"},
-    {"id":"portrait-1b5553bf","label":"Boxing subject","data":"scenes/portrait-1b5553bf/data/","calibration":"scenes/portrait-1b5553bf/camera-calibration.json","cdnVersion":"66fc2bd","aspect":0.5689655172413793,"fps":30,"steps":120,"lateral":0.06,"zoom":0.2,"poster":"scenes/portrait-1b5553bf/poster.jpg"},
-    {"id":"phone-talk","label":"Phone talk","data":"scenes/phone-talk/data/","calibration":"scenes/phone-talk/camera-calibration.json","quality":"scenes/phone-talk/quality/config.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.2,"zoom":0.2,"poster":"scenes/phone-talk/poster.jpg"},
-    {"id":"room-argue","label":"Room argue","data":"scenes/room-argue/data/","calibration":"scenes/room-argue/camera-calibration.json","quality":"scenes/room-argue/quality/config.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.2,"zoom":0.2,"poster":"scenes/room-argue/poster.jpg"},
-    {"id":"women-talk","label":"Women talk","data":"scenes/women-talk/data/","calibration":"scenes/women-talk/camera-calibration.json","quality":"scenes/women-talk/quality/config.json","stabilization":"scenes/women-talk/stabilization.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.1,"zoom":0.25,"poster":"scenes/women-talk/poster.jpg"}
+    {"id":"xhs-kso4hrfo46el7tjit2j","data":"scenes/xhs-kso4hrfo46el7tjit2j/data/","calibration":"scenes/xhs-kso4hrfo46el7tjit2j/camera-calibration.json","cdnVersion":"d29a26c","aspect":0.5666666666666667,"fps":30,"steps":120,"lateral":0.05,"zoom":0.2,"poster":"scenes/xhs-kso4hrfo46el7tjit2j/poster.jpg"},
+    {"id":"portrait-1b5553bf","data":"scenes/portrait-1b5553bf/data/","calibration":"scenes/portrait-1b5553bf/camera-calibration.json","cdnVersion":"66fc2bd","aspect":0.5689655172413793,"fps":30,"steps":120,"lateral":0.06,"zoom":0.2,"poster":"scenes/portrait-1b5553bf/poster.jpg"},
+    {"id":"phone-talk","data":"scenes/phone-talk/data/","calibration":"scenes/phone-talk/camera-calibration.json","quality":"scenes/phone-talk/quality/config.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.2,"zoom":0.2,"poster":"scenes/phone-talk/poster.jpg"},
+    {"id":"room-argue","data":"scenes/room-argue/data/","calibration":"scenes/room-argue/camera-calibration.json","quality":"scenes/room-argue/quality/config.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.2,"zoom":0.2,"poster":"scenes/room-argue/poster.jpg"},
+    {"id":"women-talk","data":"scenes/women-talk/data/","calibration":"scenes/women-talk/camera-calibration.json","quality":"scenes/women-talk/quality/config.json","stabilization":"scenes/women-talk/stabilization.json","cdnVersion":"66fc2bd","aspect":1.7777777777777777,"fps":15,"steps":120,"lateral":0.1,"zoom":0.25,"poster":"scenes/women-talk/poster.jpg"},
+    {"id":"xhs-nywh5fnqjpxqexs6yty","data":"scenes/xhs-nywh5fnqjpxqexs6yty/data/","calibration":"scenes/xhs-nywh5fnqjpxqexs6yty/camera-calibration.json","cdnVersion":"d29a26c","aspect":0.75,"fps":30,"steps":120,"lateral":0.03,"zoom":0.2,"poster":"scenes/xhs-nywh5fnqjpxqexs6yty/poster.jpg"}
   ]
 }
