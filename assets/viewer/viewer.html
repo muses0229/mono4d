@@ -50,7 +50,7 @@ let CDN_DATA = '';
 let dataBase = DATA;
 let STRIDE = 20;                      // row size, taken from the manifest at load time
 let FRAME_MS = 1000 / 30;
-let sceneConfig = { id: 'xhs-kso4hrfo46el7tjit2j', aspect: 17 / 30, fps: 30, steps: 120, lateral: 0.05, zoom: 0.2 };
+let sceneConfig = { id: 'clip-b4b4a31ed1', aspect: 528 / 928, fps: 30, steps: 120, lateral: 0.025, zoom: 0.2 };
 
 let gl, prog, vao, instBuf;
 let manifest = null, bgData = null;
@@ -750,7 +750,7 @@ async function loadForegroundFrame(index, priority) {
 }
 
 async function loadScene() {
-  const catalogResponse = await fetch('scene-catalog.json?v=xhs-manual-v2');
+  const catalogResponse = await fetch('scene-catalog.json?v=clip-movie-v1');
   if (!catalogResponse.ok) throw new Error('Could not load scene catalog');
   const catalog = await catalogResponse.json();
   const requested = new URL(window.location.href).searchParams.get('scene') || catalog.default;

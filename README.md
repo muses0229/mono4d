@@ -132,17 +132,17 @@ an allowlisted `scene` ID, for example `assets/viewer/viewer.html?scene=phone-ta
 
 | Scene ID | Foreground frames | Reference size | Playback |
 | --- | ---: | --- | --- |
-| `xhs-kso4hrfo46el7tjit2j` (default) | 32 | 1088×1920 | 30 fps |
+| `clip-b4b4a31ed1` (default) | 121 | 528×928 | 30 fps |
 | `portrait-1b5553bf` | 121 | 528×928 | 30 fps |
 | `phone-talk` | 49 | 1280×720 | 15 fps |
 | `room-argue` | 49 | 1280×720 | 15 fps |
 | `women-talk` | 49 | 1280×720 | 15 fps |
-| `xhs-nywh5fnqjpxqexs6yty` | 69 | 1440×1920 | 30 fps |
+| `movie` | 81 | 560×336 | 30 fps |
 
 `assets/viewer/scene-catalog.json` selects each scene's aspect ratio, camera
 limits, playback rate, asset directory and optional immutable CDN commit. All six
-scenes use per-column byte deltas followed by gzip. The two XHS scenes use
-approximately 220 MB of transport data; all source PLY frames and gaussians are
+scenes use per-column byte deltas followed by gzip. The new clip and movie scenes use
+approximately 462 MB of transport data; all source PLY frames and gaussians are
 retained. Only the selected scene is loaded, and switching replaces the iframe
 to release the previous scene's buffers and outstanding requests. Animation
 starts after the full sequence has buffered and loops through the complete
@@ -176,20 +176,20 @@ Generate the new datasets from the original case directories, from the workspace
 
 ```bash
 python3 site/assets/viewer/build_scenes.py portrait-1b5553bf phone-talk room-argue women-talk
-python3 site/assets/viewer/build_scenes.py xhs-kso4hrfo46el7tjit2j xhs-nywh5fnqjpxqexs6yty
-python3 site/tests/check_viewer.py xhs-kso4hrfo46el7tjit2j portrait-1b5553bf phone-talk room-argue women-talk xhs-nywh5fnqjpxqexs6yty
-python3 site/tests/check_xhs_assets.py
+python3 site/assets/viewer/build_scenes.py clip-b4b4a31ed1 movie
+python3 site/tests/check_viewer.py clip-b4b4a31ed1 portrait-1b5553bf phone-talk room-argue women-talk movie
+python3 site/tests/check_scene_assets.py
 ```
 
 Generation requires NumPy and FFmpeg (on PATH, or passed with `--ffmpeg /path/to/ffmpeg`);
 regression checks require Node.js. The
 builder reads the original PLYs, camera files and reference clips without editing
-them. The XHS cases come from `Mono4D/outputs_demo_xhs_1207-v2_2videos/`,
+them. The new cases come from `Mono4D/outputs_test_data_1207_v1_noloma/`,
 with export camera calibration recovered from their matching VGGT files. Their
-lateral/forward limits are 0.05/0.2 and 0.03/0.2 respectively, sampled from the
+lateral/forward limits are 0.025/0.2 and 0.05/0.2 respectively, sampled from the
 same 120-step translation trajectory as the reference clips. The viewer keeps
-the reference aspect ratio, including the first clip's 1080→1088 codec resize.
-XHS positions use signed-log 16-bit coordinates so the distant sky does not
+the reference aspect ratio, including the first clip's 520×918→528×928 codec resize.
+These positions use signed-log 16-bit coordinates so a distant background does not
 reduce nearby surface precision. The shader and depth sorter decode the same
 coordinates; depth buckets also use a log range to resolve nearby occlusions.
 The asset check compares every frame's point count and sub-pixel reprojection

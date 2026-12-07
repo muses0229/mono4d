@@ -1,6 +1,6 @@
-"""Check XHS payload integrity and reprojection precision against source PLYs.
+"""Check the new scene payloads and reprojection precision against source PLYs.
 
-Run from the workspace root: python3 site/tests/check_xhs_assets.py
+Run from the workspace root: python3 site/tests/check_scene_assets.py
 """
 from pathlib import Path
 import gzip
@@ -17,8 +17,13 @@ from ply_to_packed import read_vertices
 viewer = site / 'assets/viewer'
 catalog = json.loads((viewer / 'scene-catalog.json').read_text())
 sources = {
-    'xhs-kso4hrfo46el7tjit2j': 'kSo4Hrfo46El7TjiT2J-lateral-0.05-zoom-0.2',
-    'xhs-nywh5fnqjpxqexs6yty': 'nywh5FnQJPXQExS6Yty-lateral-0.03-zoom-0.2',
+    'clip-b4b4a31ed1': (
+        'Mono4D/outputs_test_data_1207_v1_noloma/clip-b4b4a31ed1-lateral-0.025-zoom-0.2',
+        'Mono4D/dataset_vepfs/4DAnyone_demo_v3_crop/vggt-omega/vggt_omega_clip-b4b4a31ed1',
+        (528, 928)),
+    'movie': (
+        'Mono4D/outputs_test_data_1207_v1_noloma/movie-lateral-0.05-zoom-0.2',
+        'Mono4D/dataset_ql/test_data_NeoVerse/videos/vggt_omega_movie', (560, 336)),
 }
 
 def digest(path):
@@ -31,7 +36,8 @@ def digest(path):
 for scene in catalog['scenes']:
     if scene['id'] not in sources:
         continue
-    source = root / 'Mono4D/outputs_demo_xhs_1207-v2_2videos' / sources[scene['id']]
+    source_path, camera_path, (width, height) = sources[scene['id']]
+    source = root / source_path
     manifest = json.loads((viewer / scene['data'] / 'manifest.json').read_text())
     calibration = json.loads((viewer / scene['calibration']).read_text())
     info = json.loads((source / 'infer_info.json').read_text())
@@ -42,8 +48,7 @@ for scene in catalog['scenes']:
     original = [source / 'ply_uncompressed/bg.ply'] + sorted(
         (source / 'ply_uncompressed').glob('fg_frame_*.ply'))
     assert len(original) == 1 + len(manifest['frames'])
-    camera_root = (root / 'Mono4D/dataset_vepfs/demo_xhs_processed_0915/vggt-omega' /
-                   ('vggt_omega_' + sources[scene['id']].split('-lateral-')[0]))
+    camera_root = root / camera_path
     def extrinsic(frame):
         result = np.eye(4)
         result[:3] = np.load(camera_root / 'extrinsics' / f'{frame:06d}.npy')
@@ -75,7 +80,6 @@ for scene in catalog['scenes']:
             decoded = (decoded @ matrix[:3, :3].T + matrix[:3, 3]) * scale
         # Compare camera projections at the reference clip's native resolution.
         # This catches near-surface grid collapse despite a visually plausible sky.
-        width, height = (1088, 1920) if scene['id'] == catalog['default'] else (1440, 1920)
         focal = np.array([manifest['camera']['focalNorm'] * width,
                           manifest['camera']['focalNormY'] * height])
         valid = (xyz[:, 2] > .05) & (decoded[:, 2] > .05)

@@ -24,6 +24,12 @@ sources = {
     'portrait-1b5553bf': (
         root / f'Mono4D/outputs_test_data_1106_v1/{uuid}-lateral-0.06-zoom-0.2',
         root / f'Mono4D/aa_test_data/vggt-omega/vggt_omega_{uuid}'),
+    'clip-b4b4a31ed1': (
+        root / 'Mono4D/outputs_test_data_1207_v1_noloma/clip-b4b4a31ed1-lateral-0.025-zoom-0.2',
+        root / 'Mono4D/dataset_vepfs/4DAnyone_demo_v3_crop/vggt-omega/vggt_omega_clip-b4b4a31ed1'),
+    'movie': (
+        root / 'Mono4D/outputs_test_data_1207_v1_noloma/movie-lateral-0.05-zoom-0.2',
+        root / 'Mono4D/dataset_ql/test_data_NeoVerse/videos/vggt_omega_movie'),
 }
 for key in ['phone-talk', 'room-argue', 'women-talk']:
     suffix = '-lateral-0.1-zoom-0.25' if key == 'women-talk' else '-lateral-0.2-zoom-0.2'
@@ -45,7 +51,7 @@ ffmpeg = Path(args.ffmpeg).resolve(strict=True)
 catalog = json.loads((viewer / 'scene-catalog.json').read_text())
 configs = {s['id']: s for s in catalog['scenes']}
 
-for key in args.scenes or sources:
+for key in args.scenes or configs:
     source, cameras = sources[key]
     source = source.resolve(strict=True)
     cameras = cameras.resolve(strict=True)
@@ -72,7 +78,7 @@ for key in args.scenes or sources:
     # Sky can be thousands of depth units away. Linear 16-bit bounds then
     # collapse nearby surfaces onto a coarse grid. Signed-log coordinates keep
     # near-scene precision while retaining every distant gaussian in 20 bytes.
-    signed_log = key.startswith('xhs-')
+    signed_log = key.startswith('xhs-') or key in ('clip-b4b4a31ed1', 'movie')
     encode_position = lambda xyz: np.sign(xyz) * np.log1p(np.abs(xyz))
     packed_lo = encode_position(lo) if signed_log else lo
     packed_span = np.maximum(encode_position(hi) - packed_lo, 1e-5) if signed_log else span
