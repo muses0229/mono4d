@@ -137,7 +137,7 @@ an allowlisted `scene` ID, for example `assets/viewer/viewer.html?scene=phone-ta
 | `phone-talk` | 49 | 1280×720 | 15 fps |
 | `room-argue` | 49 | 1280×720 | 15 fps |
 | `women-talk` | 49 | 1280×720 | 15 fps |
-| `movie-v3` | 81 | 560×336 | 30 fps |
+| `movie-v3` | 81 | 560×336 | 15 fps |
 
 `assets/viewer/scene-catalog.json` selects each scene's aspect ratio, camera
 limits, playback rate, asset directory and optional immutable CDN commit. All six

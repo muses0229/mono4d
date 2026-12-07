@@ -750,7 +750,7 @@ async function loadForegroundFrame(index, priority) {
 }
 
 async function loadScene() {
-  const catalogResponse = await fetch('scene-catalog.json?v=movie-v3');
+  const catalogResponse = await fetch('scene-catalog.json?v=movie-v3-15fps');
   if (!catalogResponse.ok) throw new Error('Could not load scene catalog');
   const catalog = await catalogResponse.json();
   const requested = new URL(window.location.href).searchParams.get('scene') || catalog.default;
