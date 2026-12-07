@@ -30,6 +30,9 @@ sources = {
     'movie': (
         root / 'Mono4D/outputs_test_data_1207_v1_noloma/movie-lateral-0.05-zoom-0.2',
         root / 'Mono4D/dataset_ql/test_data_NeoVerse/videos/vggt_omega_movie'),
+    'movie-v3': (
+        root / 'Mono4D/outputs_test_data_1207_v3_noloma_nocompress/movie-lateral-0.05-zoom-0.2',
+        root / 'Mono4D/dataset_ql/test_data_NeoVerse/videos/vggt_omega_movie'),
 }
 for key in ['phone-talk', 'room-argue', 'women-talk']:
     suffix = '-lateral-0.1-zoom-0.25' if key == 'women-talk' else '-lateral-0.2-zoom-0.2'
@@ -63,6 +66,8 @@ for key in args.scenes or configs:
     data = output / 'data'
     data.mkdir(parents=True, exist_ok=True)
     bg_file = source / 'ply_uncompressed/bg.ply'
+    if not bg_file.is_file():
+        bg_file = source / 'ply/bg.ply'
     all_files = [bg_file] + files
     # Include all foreground bounds as well, so no moving points get clipped.
     lo = np.full(3, np.inf)
@@ -71,6 +76,14 @@ for key in args.scenes or configs:
         v = read_vertices(str(file))
         xyz = np.stack([v['x'], v['y'], v['z']], axis=1)
         if not np.isfinite(xyz).all(): raise ValueError(f'Non-finite positions in {file.name}')
+        for attr in ('f_dc_0', 'f_dc_1', 'f_dc_2', 'scale_0', 'scale_1', 'scale_2',
+                     'rot_0', 'rot_1', 'rot_2', 'rot_3'):
+            if not np.isfinite(v[attr]).all():
+                raise ValueError(f'Non-finite {attr} in {file.name}')
+        # +inf is the PLY logit for an opacity of exactly one; NaN and -inf
+        # indicate corrupt or invisible points in these opacity-filtered PLYs.
+        if np.isnan(v['opacity']).any() or np.isneginf(v['opacity']).any():
+            raise ValueError(f'Invalid opacity in {file.name}')
         lo = np.minimum(lo, xyz.min(axis=0))
         hi = np.maximum(hi, xyz.max(axis=0))
     lo = lo.astype(np.float32)
@@ -78,7 +91,7 @@ for key in args.scenes or configs:
     # Sky can be thousands of depth units away. Linear 16-bit bounds then
     # collapse nearby surfaces onto a coarse grid. Signed-log coordinates keep
     # near-scene precision while retaining every distant gaussian in 20 bytes.
-    signed_log = key.startswith('xhs-') or key in ('clip-b4b4a31ed1', 'movie')
+    signed_log = key.startswith('xhs-') or key in ('clip-b4b4a31ed1', 'movie', 'movie-v3')
     encode_position = lambda xyz: np.sign(xyz) * np.log1p(np.abs(xyz))
     packed_lo = encode_position(lo) if signed_log else lo
     packed_span = np.maximum(encode_position(hi) - packed_lo, 1e-5) if signed_log else span
@@ -120,6 +133,8 @@ for key in args.scenes or configs:
     (data / 'manifest.json').write_text(json.dumps(manifest, separators=(',', ':')))
     (output / 'camera-calibration.json').write_text(json.dumps(build_calibration(cameras, info), separators=(',', ':')))
     reference = source / 'renderings_uncompressed/all_frames.mp4'
+    if not reference.is_file():
+        reference = source / 'renderings/all_frames.mp4'
     shutil.copyfile(reference, output / 'reference.mp4')
     subprocess.run([str(ffmpeg), '-v', 'error', '-i', str(reference), '-frames:v', '1',
                     '-vf', 'scale=320:-2', '-q:v', '2', '-y', str(output / 'poster.jpg')], check=True)

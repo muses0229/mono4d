@@ -21,8 +21,8 @@ sources = {
         'Mono4D/outputs_test_data_1207_v1_noloma/clip-b4b4a31ed1-lateral-0.025-zoom-0.2',
         'Mono4D/dataset_vepfs/4DAnyone_demo_v3_crop/vggt-omega/vggt_omega_clip-b4b4a31ed1',
         (528, 928)),
-    'movie': (
-        'Mono4D/outputs_test_data_1207_v1_noloma/movie-lateral-0.05-zoom-0.2',
+    'movie-v3': (
+        'Mono4D/outputs_test_data_1207_v3_noloma_nocompress/movie-lateral-0.05-zoom-0.2',
         'Mono4D/dataset_ql/test_data_NeoVerse/videos/vggt_omega_movie', (560, 336)),
 }
 
@@ -43,9 +43,15 @@ for scene in catalog['scenes']:
     info = json.loads((source / 'infer_info.json').read_text())
     assert len(manifest['frames']) == len(calibration['frames']) == info['num_frames']
     assert manifest['positionEncoding'] == 'signed-log'
-    assert digest(source / 'renderings_uncompressed/all_frames.mp4') == digest(
+    reference = source / 'renderings_uncompressed/all_frames.mp4'
+    if not reference.is_file():
+        reference = source / 'renderings/all_frames.mp4'
+    assert digest(reference) == digest(
         viewer / scene['data'] / '../reference.mp4')
-    original = [source / 'ply_uncompressed/bg.ply'] + sorted(
+    bg_file = source / 'ply_uncompressed/bg.ply'
+    if not bg_file.is_file():
+        bg_file = source / 'ply/bg.ply'
+    original = [bg_file] + sorted(
         (source / 'ply_uncompressed').glob('fg_frame_*.ply'))
     assert len(original) == 1 + len(manifest['frames'])
     camera_root = root / camera_path
@@ -63,12 +69,17 @@ for scene in catalog['scenes']:
     for index, (entry, path) in enumerate(zip([manifest['background']] + manifest['frames'], original)):
         vertices = read_vertices(str(path))
         assert entry['count'] == len(vertices), f'{path.name}: gaussians were lost'
+        assert not np.isnan(vertices['opacity']).any(), f'{path.name}: opacity contains NaN'
+        assert not np.isneginf(vertices['opacity']).any(), f'{path.name}: invisible opacity'
         compressed = (viewer / scene['data'] / entry['file']).read_bytes()
         assert len(compressed) == entry['transferBytes']
         delta = np.frombuffer(gzip.decompress(compressed), dtype=np.uint8).reshape(entry['row'], entry['count'])
         rows = (np.cumsum(delta, axis=1, dtype=np.uint32) % 256).astype(np.uint8).T.copy()
         assert rows.nbytes == entry['bytes']
         quantized = rows[:, :6].copy().view('<u2').reshape(-1, 3)
+        expected_alpha = np.round(255 / (1 + np.exp(-np.clip(vertices['opacity'], -30, 30)))).astype(np.uint8)
+        assert np.array_equal(rows[:, 9], expected_alpha), f'{path.name}: packed opacity differs from source'
+        assert np.all(rows[:, 9] > 0), f'{path.name}: opacity-filtered gaussians became transparent'
         log_xyz = np.asarray(manifest['positionMin']) + quantized / 65535 * manifest['positionSpan']
         decoded = np.sign(log_xyz) * np.expm1(np.abs(log_xyz))
         xyz = np.stack([vertices[axis] for axis in ('x', 'y', 'z')], axis=1).astype(np.float64)

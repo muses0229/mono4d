@@ -137,12 +137,12 @@ an allowlisted `scene` ID, for example `assets/viewer/viewer.html?scene=phone-ta
 | `phone-talk` | 49 | 1280×720 | 15 fps |
 | `room-argue` | 49 | 1280×720 | 15 fps |
 | `women-talk` | 49 | 1280×720 | 15 fps |
-| `movie` | 81 | 560×336 | 30 fps |
+| `movie-v3` | 81 | 560×336 | 30 fps |
 
 `assets/viewer/scene-catalog.json` selects each scene's aspect ratio, camera
 limits, playback rate, asset directory and optional immutable CDN commit. All six
 scenes use per-column byte deltas followed by gzip. The new clip and movie scenes use
-approximately 462 MB of transport data; all source PLY frames and gaussians are
+approximately 587 MB of transport data; all source PLY frames and gaussians are
 retained. Only the selected scene is loaded, and switching replaces the iframe
 to release the previous scene's buffers and outstanding requests. Animation
 starts after the full sequence has buffered and loops through the complete
@@ -176,15 +176,16 @@ Generate the new datasets from the original case directories, from the workspace
 
 ```bash
 python3 site/assets/viewer/build_scenes.py portrait-1b5553bf phone-talk room-argue women-talk
-python3 site/assets/viewer/build_scenes.py clip-b4b4a31ed1 movie
-python3 site/tests/check_viewer.py clip-b4b4a31ed1 portrait-1b5553bf phone-talk room-argue women-talk movie
+python3 site/assets/viewer/build_scenes.py clip-b4b4a31ed1 movie-v3
+python3 site/tests/check_viewer.py clip-b4b4a31ed1 portrait-1b5553bf phone-talk room-argue women-talk movie-v3
 python3 site/tests/check_scene_assets.py
 ```
 
 Generation requires NumPy and FFmpeg (on PATH, or passed with `--ffmpeg /path/to/ffmpeg`);
 regression checks require Node.js. The
 builder reads the original PLYs, camera files and reference clips without editing
-them. The new cases come from `Mono4D/outputs_test_data_1207_v1_noloma/`,
+them. The clip comes from `Mono4D/outputs_test_data_1207_v1_noloma/` and the
+movie from `Mono4D/outputs_test_data_1207_v3_noloma_nocompress/`,
 with export camera calibration recovered from their matching VGGT files. Their
 lateral/forward limits are 0.025/0.2 and 0.05/0.2 respectively, sampled from the
 same 120-step translation trajectory as the reference clips. The viewer keeps
@@ -193,6 +194,8 @@ These positions use signed-log 16-bit coordinates so a distant background does n
 reduce nearby surface precision. The shader and depth sorter decode the same
 coordinates; depth buckets also use a log range to resolve nearby occlusions.
 The asset check compares every frame's point count and sub-pixel reprojection
-against its source PLY and verifies the copied reference video's SHA-256.
+against its source PLY, verifies packed opacity, and checks the copied reference
+video's SHA-256. Export rejects NaN opacity; positive infinity is a valid logit
+for an opacity of one and is mapped to opaque.
 New payloads load from the page's own asset directory. After committing them, set their `cdnVersion` entries to that
 immutable data commit before publishing the page update.
