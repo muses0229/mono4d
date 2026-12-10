@@ -8,8 +8,8 @@ No build step, no dependencies. Plain HTML/CSS/JS.
 
 ```
 site/
-├── index.html              # password gate
-├── page.html               # the actual page (behind the gate)
+├── index.html              # redirects to the project page
+├── page.html               # the public project page
 ├── .nojekyll               # keep assets/ untouched on GitHub Pages
 ├── assets/
 │   ├── css/style.css       # all styles
@@ -25,35 +25,17 @@ site/
 ```bash
 cd site
 python3 -m http.server 8000
-# open http://localhost:8000  → password gate
+# open http://localhost:8000  → project page
 ```
 
 A local server is required (rather than opening `index.html` directly) so the videos
 stream with HTTP range requests.
 
-## Password gate
-
-`index.html` is a small gate: it accepts a password, remembers the unlock in
-`sessionStorage`, then redirects to `page.html`. `page.html` bounces back to the gate
-when that flag is missing, so the page cannot be reached by typing its URL.
-
-Only the SHA-256 digest is stored — never the plaintext. Change the password with:
-
-```bash
-./set-password.sh 'new-password'    # from the repository root
-```
-
-**This is a client-side lock, not real security.** It stops casual visitors and
-keeps the page out of search engines (`noindex`), but anyone who reads the HTML can
-fetch `page.html` and the assets directly. Use it for reviewers and collaborators,
-not for anything that must stay confidential.
-
 ## Live site
 
 <https://muses0229.github.io/mono4d/>
 
-The repository is public (GitHub Pages requires it on the free plan), so the URL can
-be shared freely while the page itself stays behind the password gate.
+The project page is publicly accessible at both the root URL and `page.html`.
 
 ## Deploy to GitHub Pages
 

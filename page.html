@@ -26,12 +26,6 @@
       history.replaceState(null, '', url.pathname + url.search + url.hash);
     }
   })();
-  /* Redirect to the gate unless this session already unlocked it. */
-  (function () {
-    var ok = false;
-    try { ok = sessionStorage.getItem('mono4d.unlocked') === '1'; } catch (e) {}
-    if (!ok) location.replace('index.html');
-  })();
 </script>
 </head>
 <body>
